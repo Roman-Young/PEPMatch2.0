@@ -22,7 +22,7 @@ ORDER = [('PEPMatch', 'PEPMatch 2.0'), ('BLAST (short)', 'BLAST\n(short)'),
          ('MMseqs2', 'MMseqs2')]
 PANELS = [
   ('cosmic_indel', 'COSMIC (3,510 queries, 9-mers, 1-indel)'),
-  ('cedar_indel', 'CEDAR (50 queries, 8–26 aa, 1-indel)'),
+  ('cedar_indel', 'CEDAR (56 peptides, 8–26 aa, 1-indel)'),
   ('synth_2indel_5k', 'Synthetic (5,000 queries, 8–25 aa, 2-indel)'),
 ]
 
