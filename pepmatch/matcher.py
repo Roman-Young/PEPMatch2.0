@@ -16,6 +16,9 @@ FASTA_EXTENSIONS = {
 MIN_TARGET_LEN = 2
 # preprocess.rs packs each k-mer into a u128, one byte per residue.
 MAX_INDEX_K = 16
+# A short-target hit sharing fewer residues than this with the query is flagged as a likely
+# chance match: on the human proteome every such hit came from a 2-7 residue entry.
+SHORT_TARGET_CHANCE_RESIDUES = 5
 
 def output_matches(df: pl.DataFrame, output_format: str, output_name: str) -> None:
   """Write the results to disk in `output_format`, appending the extension if absent."""
@@ -499,6 +502,15 @@ class Matcher:
     if not hits:
       return None
     hits.sort(key=lambda h: h[:4])   # query order, then protein, then where in the query
+
+    # An entry of a few residues occurs by chance in many queries, so its hits say little.
+    # Residues shared = entry length minus the edits used (a lower bound for deletions).
+    chance = [h for h in hits if len(h[6]) - h[8] < SHORT_TARGET_CHANCE_RESIDUES]
+    if chance:
+      lengths = sorted({len(h[6]) for h in chance})
+      print(f"Warning: {len(chance)} short-target hit(s) share fewer than {SHORT_TARGET_CHANCE_RESIDUES} "
+            f"residues with their query (entry lengths: {lengths}); sequences that short are likely "
+            f"to occur in a query by chance.")
 
     labels = {}
     positions = []

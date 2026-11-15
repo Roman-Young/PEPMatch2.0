@@ -350,3 +350,20 @@ def test_cli_switch_is_off_unless_given(tmp_path, monkeypatch, flag, rows):
     assert df.select('Query start', 'Query end').rows() == rows
   else:
     assert 'Query start' not in df.columns and df.height == 1 and df['Matched Sequence'][0] is None
+
+
+def test_hits_too_short_to_mean_much_are_flagged(tmp_path, capsys):
+  # A 3-residue entry sits inside many queries by chance; a 9-residue one does not.
+  search(tmp_path, {'T3': QUERY[2:5], 'N9': QUERY[3:12]})
+  out = capsys.readouterr().out
+  assert '1 short-target hit(s) share fewer than 5 residues with their query (entry lengths: [3])' in out
+
+
+def test_edits_count_against_the_residues_shared(tmp_path, capsys):
+  # Six residues with two mismatches leave four in common: flagged. Exact, the same entry is not.
+  entry = QUERY[3:9]
+  mutated = 'W' + entry[1:5] + 'W'
+  search(tmp_path, {'M6': mutated}, max_mismatches=2)
+  assert 'entry lengths: [6]' in capsys.readouterr().out
+  search(tmp_path, {'E6': entry})
+  assert 'share fewer than' not in capsys.readouterr().out
