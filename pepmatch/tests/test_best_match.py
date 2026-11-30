@@ -87,6 +87,22 @@ def test_best_match_one_row_per_query_across_the_whole_ladder(tmp_path):
     assert row['Mismatches'] == min_hamming(LADDER_PROTEIN, row['Query Sequence'])
 
 
+def test_best_match_warns_once_when_a_peptide_is_searched_past_the_guarantee(tmp_path, capsys):
+  # A 10-mer is guaranteed up to 10 // 2 - 1 = 4 mismatches. ADWWWWIKWW is 6 off ADEFGHIKLN
+  # and still shares the 2-mers AD and IK, so it is found, but only past the guarantee.
+  df = run_best_match(tmp_path, LADDER_FASTA, ['NALVEATRFC', 'ADWWWWIKWW'])
+  out = capsys.readouterr().out
+  assert out.count('within the recall guarantee') == 1
+  assert 'Warning: 1 peptide(s)' in out
+  assert df.filter(pl.col('Query Sequence') == 'ADWWWWIKWW')['Mismatches'].to_list() == [6]
+
+
+def test_best_match_does_not_warn_when_every_match_is_within_the_guarantee(tmp_path, capsys):
+  # The 4-off KLMNPQRSTV sits exactly at a 10-mer's guarantee.
+  run_best_match(tmp_path, LADDER_FASTA, ['NALVEATRFC', 'NALVEATRFD', 'KLMNPQRSTV'])
+  assert 'recall guarantee' not in capsys.readouterr().out
+
+
 def test_best_match_unmatchable_peptide_kept_as_null_miss_row(tmp_path):
   # WWWWWWWWWW shares no residue with the proteome, so even the final k=2 rung
   # (budget climbing to len-1) cannot reach it. It must survive as an explicit

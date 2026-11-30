@@ -476,12 +476,16 @@ class Matcher:
     remaining = self._positional_query()
     budgets = {qid: best_match_budgets(len(seq)) for qid, seq in remaining}
     frames = []
+    past_guarantee = set()
     round_number = 0
     while remaining:
       by_budget, exhausted = {}, []
       for qid, seq in remaining:
         if round_number < len(budgets[qid]):
-          by_budget.setdefault(budgets[qid][round_number], []).append((qid, seq))
+          budget = budgets[qid][round_number]
+          by_budget.setdefault(budget, []).append((qid, seq))
+          if budget > len(seq) // 2 - 1:
+            past_guarantee.add(qid)
         else:
           exhausted.append((qid, seq))
       matched = set()
@@ -495,6 +499,12 @@ class Matcher:
       remaining = [(qid, seq) for qid, seq in remaining if qid not in matched and round_number < len(budgets[qid])]
       print(f"  -> round {round_number + 1}: {len(remaining)} remaining")
       round_number += 1
+    if past_guarantee:
+      # A peptide of length L has L // 2 disjoint 2-mers, so up to L // 2 - 1 mismatches one
+      # of them is sure to match exactly. Past that a seed may hold a mismatch every time.
+      print(f"Warning: {len(past_guarantee)} peptide(s) had no match within the recall guarantee "
+            f"(L // 2 - 1 mismatches for a peptide of length L) and were searched past it; for "
+            f"them a closer match than the one reported, or any match at all, may have been missed.")
     best = self._best_match_filter(pl.concat(frames, how='vertical_relaxed'))
     return self._with_query_ids(best.sort(pl.col('Query ID').cast(pl.Int64)))
 
