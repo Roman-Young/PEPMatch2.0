@@ -1,34 +1,33 @@
-"""Timing for the short-target search: Matcher(short_targets=True).
+"""Timing for the final branch: per-length k with the short-target (reversed) search, against the
+short-target branch as it was (one k per batch, its own reversed k rule).
+
+Each --variant NAME=FOLDER is a built pepmatch (an unpacked wheel); every config runs once per
+variant, each in its own process with only that folder on sys.path, so the variants share the
+Python and polars and differ only in pepmatch. The first variant is the reference.
 
 With short_targets on, after the normal (forward) search PEPMatch also reports proteome
 entries shorter than the query that lie inside it, by searching those entries against a
-small index of the queries. This script measures what that costs and checks that it finds
-what it should, on one node, one config at a time.
+small index of the queries.
 
 Tiers (--tiers, default all):
   A  human proteome x the 4 benchmark query sets x 5 modes x flag off/on
   B  synthetic epitope DB (N entries of 8-25 aa cut from human.fasta) x Q queries of
      15-20 aa x 5 modes x off/on, for N in --sizes-b and Q in --q-sizes
-  C  the same at N = --n-c (1M by default) for --q-c queries
-  D  k rule: the shipped rule (forward's: one k from the shortest entry, indel short/rest
-     split) vs per-length k, at N = --n-de, Q = --q-de. Per-length runs the shipped
-     reversed pass once per entry length, so each pass picks that length's own k with
-     the shipped code itself; its query index is rebuilt per length (milliseconds).
-  E  minimum entry length (MIN_TARGET_LEN 2 / 5 / 8) on the tier-D DB and on human
+  C  the same at N = --n-c (1M by default) for each Q in --q-c
   O  oracle: a query subsample against the smallest tier-B DB, compared with the brute
-     force definition used by pepmatch/tests/test_short_targets_property.py
+     force definition used by pepmatch/tests/test_short_targets_property.py (last variant)
 
-Each config runs in its own process (so peak RSS is that config's), with one untimed
-warm-up and --repeats timed runs; the median is reported. Proteome index builds happen in
-the warm-up, are timed separately and never count as search time. Stage times come from
-wrapping the engine calls the matcher makes; forward and reversed calls are told apart by
-the index they read (the reversed pass reads its temporary queries index).
+Each config runs with one untimed warm-up and --repeats timed runs; the median is reported.
+Proteome index builds happen in the warm-up, are timed separately and never count as search
+time. Each variant has its own index folder. Stage times come from wrapping the engine calls
+the matcher makes.
 
-Checks: flag-on forward rows == flag-off rows for the same config; every planted entry
-whose edits fit the mode's budget is found; tier O has zero false and zero missed rows
-for entries long enough for the seed guarantee (>= 2 * (edits + 1) residues).
+Checks: every variant returns the same rows (a fingerprint of the sorted hit rows, so row
+order inside a query may differ); flag-on forward rows == flag-off rows; every planted entry
+whose edits fit the mode's budget is found; tier O has zero false and zero missed rows for
+entries long enough for the seed guarantee (>= 2 * (edits + 1) residues).
 
-  time-short-targets.py --workdir W --outdir R [--smoke] [--expect-so-sha256 SHA]
+  time-final-short-targets.py --workdir W --outdir R --variant old=DIR --variant new=DIR [--smoke]
 """
 import argparse
 import contextlib
@@ -59,7 +58,7 @@ EDITS = {'exact': ('mm', 0), 'mm1': ('mm', 1), 'mm2': ('mm', 2), 'indel1': ('ind
 QUERY_SETS = ['mhc-ligands', 'neoepitopes', 'milk-peptides', 'coronavirus']
 AMINO_ACIDS = 'ACDEFGHIKLMNPQRSTVWY'
 NOISE_LEN = 8   # reversed hits on entries shorter than this are reported as noise
-FIELDS = ['tier', 'dataset', 'n_entries', 'n_queries', 'mode', 'flag', 'variant', 'status',
+FIELDS = ['tier', 'dataset', 'n_entries', 'n_queries', 'mode', 'flag', 'variant', 'status', 'rows_sha256',
           'total_s', 'forward_s', 'reversed_s', 'pick_s', 'qindex_s', 'rev_search_s',
           'translate_merge_s', 'index_build_s', 'repeats_s', 'peak_mb', 'hit_rows',
           'forward_rows', 'added_rows', 'noise_rows', 'planted_in_budget', 'planted_found',
@@ -176,7 +175,40 @@ def in_budget(mode, kind, n):
 
 # ── one config, in its own process ───────────────────────────────────────────────────
 
+def use_variant(site):
+  """Import pepmatch from `site` only, and check the engine is the one the build job recorded."""
+  sys.path.insert(0, site)
+  import pepmatch
+  from pepmatch import _rs
+  if not str(Path(pepmatch.__file__).resolve()).startswith(str(Path(site).resolve())):
+    sys.exit(f'FATAL: pepmatch came from {pepmatch.__file__}, not {site}')
+  so_sha = sha256(Path(_rs.__file__))
+  recorded = Path(site) / 'ENGINE_SHA256'
+  if recorded.exists() and recorded.read_text().strip() != so_sha:
+    sys.exit(f'FATAL: engine sha256 {so_sha[:12]} != the build job\'s {recorded.read_text()[:12]}')
+  if not hasattr(_rs, 'rs_short_target_match'):
+    sys.exit('FATAL: this engine has no rs_short_target_match: not a short-targets build')
+  return so_sha
+
+
+def rows_sha256(df):
+  """Fingerprint of the hit rows, sorted, so variants that order a query's rows differently
+  still compare equal when they return the same rows."""
+  import polars as pl
+  hits = df.filter(pl.col('Matched Sequence').is_not_null())
+  cols = [c for c in ('Query ID', 'Query Sequence', 'Matched Sequence', 'Protein ID', 'Mismatches', 'Indels',
+                      'Mutated Positions', 'Indel Positions', 'Index start', 'Index end', 'Query start', 'Query end')
+          if c in hits.columns]
+  rows = sorted(tuple('' if v is None else str(v) for v in r) for r in hits.select(cols).rows())
+  return hashlib.sha256(repr((cols, rows)).encode()).hexdigest()
+
+
 def run_child(cfg):
+  if cfg.get('oracle'):
+    use_variant(cfg['site'])
+    print('RESULT ' + json.dumps(run_oracle(**cfg['oracle'])))
+    return
+  engine = use_variant(cfg['site'])
   import polars as pl
   import pepmatch.matcher as M
   from pepmatch import Matcher
@@ -199,40 +231,24 @@ def run_child(cfg):
     return real
 
   def is_queries_index(path):
+    # The final branch's search calls take a list of indexes, one per k.
+    path = path[0] if isinstance(path, list) else path
     return Path(str(path)).name.startswith('queries')
   wrap('rs_preprocess', lambda a: 'qindex' if is_queries_index(a[2]) else 'index_build')
   wrap('rs_match', lambda a: 'rev_search' if is_queries_index(a[0]) else 'forward_engine')
   wrap('rs_indel_match', lambda a: 'rev_search' if is_queries_index(a[0]) else 'forward_engine')
   # The reversed pass: a length histogram to choose k ('pick'), then one Rust call per length
   # group that reads the entries from the index and returns only hits ('rev_search').
-  real_lengths = wrap('rs_short_lengths', lambda a: 'pick')
+  wrap('rs_short_lengths', lambda a: 'pick')
   wrap('rs_short_target_match', lambda a: 'rev_search')
-  wrapped_lengths, wrapped_fused = M.rs_short_lengths, M.rs_short_target_match
 
   counts = {}
   real_search, real_merge = Matcher._short_target_search, Matcher._merge_short_targets
 
-  def per_length(self, pepidx_path):
-    # The shipped pass, once per entry length: its own k rule then picks that length's k. The
-    # histogram is narrowed to one length, and the search call's range clamped to it.
-    longest = max(len(s) for _, s in self.query)
-    frames = []
-    for length, _ in real_lengths(pepidx_path, M.MIN_TARGET_LEN, longest):
-      M.rs_short_lengths = lambda p, lo, hi, L=length: real_lengths(p, L, L + 1)
-      M.rs_short_target_match = (lambda pp, qp, lo, hi, *rest, L=length:
-                                 wrapped_fused(pp, qp, max(lo, L), min(hi, L + 1), *rest))
-      try:
-        df = real_search(self, pepidx_path)
-      finally:
-        M.rs_short_lengths, M.rs_short_target_match = wrapped_lengths, wrapped_fused
-      if df is not None:
-        frames.append(df)
-    return pl.concat(frames) if frames else None
-
-  def timed_search(self, pepidx_path):
+  def timed_search(self, *args):   # the old branch passes the index path, the final one does not
     t = time.perf_counter()
     try:
-      return per_length(self, pepidx_path) if cfg['variant'] == 'per-length' else real_search(self, pepidx_path)
+      return real_search(self, *args)
     finally:
       add('reversed_search_total', time.perf_counter() - t)
 
@@ -244,9 +260,6 @@ def run_child(cfg):
     finally:
       add('merge', time.perf_counter() - t)
   Matcher._short_target_search, Matcher._merge_short_targets = timed_search, timed_merge
-
-  if cfg.get('floor'):
-    M.MIN_TARGET_LEN = cfg['floor']
 
   def once():
     stage.clear()
@@ -273,10 +286,14 @@ def run_child(cfg):
              qindex_s=med('qindex'), rev_search_s=med('rev_search'),
              translate_merge_s=rev_total - med('pick') - med('qindex') - med('rev_search'),
              index_build_s=warm.get('index_build', 0.0), repeats_s=';'.join(f'{t:.4f}' for t in totals),
-             peak_mb=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, hit_rows=hits.height)
+             peak_mb=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, hit_rows=hits.height,
+             rows_sha256=rows_sha256(df), engine_sha256=engine)
   if cfg['flag'] == 'on':
     forward = warm_counts.get('forward_rows', hits.height)
-    added = hits.slice(forward)
+    # Added rows are the ones that do not span the whole query (the final branch puts each
+    # query's added rows right after its forward rows, the old branch after all of them).
+    whole = (pl.col('Query start') == 1) & (pl.col('Query end') == pl.col('Query Sequence').str.len_chars())
+    added = hits.filter(~whole)
     # A search that hit nothing leaves the column typed Null, which has no string methods.
     entry_len = pl.col('Matched Sequence').cast(pl.Utf8).str.len_chars()
     row.update(forward_rows=forward, added_rows=added.height, noise_rows=added.filter(entry_len < NOISE_LEN).height)
@@ -297,14 +314,14 @@ def _oracle_one(args):
   return expected_rows([query], entries, mode)
 
 
-def run_oracle(queries_path, db_path, mode, n, workdir, threads):
+def run_oracle(queries_path, db_path, mode, n, index_dir, threads):
   """Brute-force definition vs the engine, n queries against the whole DB."""
   from multiprocessing import Pool
   from pepmatch import Matcher
   queries = [s for _, s in read_fasta(queries_path)][:n]
   entries = {header.split('|')[1]: seq for header, seq in read_fasta(db_path)}
   with contextlib.redirect_stdout(io.StringIO()):
-    df = Matcher(query=queries, proteome_file=str(db_path), preprocessed_files_path=str(workdir / 'index'),
+    df = Matcher(query=queries, proteome_file=str(db_path), preprocessed_files_path=str(index_dir),
                  output_format='dataframe', short_targets=True, **MODES[mode]).match()
   found = {(r['Query Sequence'], r['Protein ID'], r['Matched Sequence'], r['Index start'], r['Index end'],
             r['Query start'], r['Query end']) for r in df.iter_rows(named=True) if r['Matched Sequence'] is not None}
@@ -322,59 +339,58 @@ def run_oracle(queries_path, db_path, mode, n, workdir, threads):
 # ── driver ───────────────────────────────────────────────────────────────────────────
 
 def provenance(args):
-  import pepmatch
-  import polars
-  from pepmatch import _rs
-  so = Path(_rs.__file__).resolve()
-  so_sha = sha256(so)
-  if args.expect_so_sha256 and so_sha != args.expect_so_sha256:
-    sys.exit(f'FATAL: engine sha256 {so_sha[:12]} != the build job\'s {args.expect_so_sha256[:12]}')
-  if not hasattr(_rs, 'rs_short_target_match'):
-    sys.exit('FATAL: this engine has no rs_short_target_match: not the short-targets branch (f7962f3 or later)')
   head = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=REPO, capture_output=True, text=True).stdout.strip()
   cpu = ''
   with contextlib.suppress(Exception):
     cpu = next(line.split(':', 1)[1].strip() for line in open('/proc/cpuinfo') if line.startswith('model name'))
-  return {'host': platform.node(), 'cpu': cpu, 'cpus_available': len(os.sched_getaffinity(0)),
-          'python': platform.python_version(), 'polars': polars.__version__,
-          'pepmatch': str(Path(pepmatch.__file__).parent), 'git_head': head, 'engine_sha256': so_sha,
+  info = {'host': platform.node(), 'cpu': cpu, 'cpus_available': len(os.sched_getaffinity(0)),
+          'python': platform.python_version(), 'harness_git_head': head,
           'started': time.strftime('%Y-%m-%dT%H:%M:%S%z')}
+  for name, site in args.variants:
+    commit = Path(site) / 'COMMIT'
+    info[f'variant {name}'] = f"{site} commit {commit.read_text().strip() if commit.exists() else '?'}"
+  return info
 
 
 def main():
   ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
   ap.add_argument('--workdir', type=Path, required=True)
   ap.add_argument('--outdir', type=Path, required=True)
+  ap.add_argument('--variant', action='append', default=[], metavar='NAME=FOLDER',
+                  help='a built pepmatch to time; repeat for each; the first is the reference')
   ap.add_argument('--proteome', type=Path, default=BENCH / 'proteomes' / 'human.fasta')
   ap.add_argument('--queries-dir', type=Path, default=BENCH / 'queries')
-  ap.add_argument('--tiers', default='A,B,D,E,C,O')
+  ap.add_argument('--tiers', default='A,B,C,O')
   ap.add_argument('--sizes-b', default='10000,100000')
   ap.add_argument('--q-sizes', default='100,1000,10000')
   ap.add_argument('--n-c', type=int, default=1_000_000)
-  ap.add_argument('--q-c', default='1000')
+  ap.add_argument('--q-c', default='1000,10000')
   ap.add_argument('--modes-c', default=','.join(MODES))
-  ap.add_argument('--n-de', type=int, default=100_000)
-  ap.add_argument('--q-de', type=int, default=1000)
   ap.add_argument('--oracle-n', type=int, default=200)
   ap.add_argument('--repeats', type=int, default=3)
   ap.add_argument('--cap-min', type=float, default=45)
   ap.add_argument('--seed', type=int, default=20261106)
   ap.add_argument('--threads', type=int, default=len(os.sched_getaffinity(0)))
   ap.add_argument('--smoke', action='store_true', help='tiny sizes, 1 repeat, a ~3,500-protein human subset')
-  ap.add_argument('--expect-so-sha256', default='')
   ap.add_argument('--child', help=argparse.SUPPRESS)
   args = ap.parse_args()
   if args.child:
     return run_child(json.loads(args.child))
 
+  if not args.variant:
+    sys.exit('give at least one --variant NAME=FOLDER')
+  args.variants = []
+  for spec in args.variant:
+    name, _, site = spec.partition('=')
+    if not name or not site or not Path(site, 'pepmatch').is_dir():
+      sys.exit(f'--variant {spec}: expected NAME=FOLDER with a pepmatch/ package in FOLDER')
+    args.variants.append((name, str(Path(site).resolve())))
   if args.smoke:
     args.sizes_b, args.q_sizes, args.n_c, args.q_c = '1000', '50,200', 5000, '100'
-    args.n_de, args.q_de, args.oracle_n, args.repeats, args.cap_min = 2000, 100, 20, 1, 10
+    args.oracle_n, args.repeats, args.cap_min = 20, 1, 10
   args.workdir.mkdir(parents=True, exist_ok=True)
   args.outdir.mkdir(parents=True, exist_ok=True)
   info = provenance(args)
-  index_dir = args.workdir / 'index'
-  index_dir.mkdir(exist_ok=True)
   tiers = set(args.tiers.split(','))
 
   proteome = read_fasta(args.proteome)
@@ -411,12 +427,18 @@ def main():
       data[qpath.name] = (str(qpath), sha256(qpath))
     return qsets[(n, q)]
 
+  def index_dir(variant):   # each variant builds and reads its own indexes
+    path = args.workdir / f'index-{variant}'
+    path.mkdir(exist_ok=True)
+    return str(path)
+
   configs = []
 
-  def add(tier, dataset, n, q, mode, flag, proteome_path, query_path, plants=None, variant='shipped', floor=None):
-    configs.append(dict(tier=tier, dataset=dataset, n_entries=n, n_queries=q, mode=mode, flag=flag, variant=variant,
-                        floor=floor, proteome=str(proteome_path), queries=str(query_path), plants=plants,
-                        index_dir=str(index_dir), repeats=args.repeats))
+  def add(tier, dataset, n, q, mode, flag, proteome_path, query_path, plants=None):
+    for variant, site in args.variants:
+      configs.append(dict(tier=tier, dataset=dataset, n_entries=n, n_queries=q, mode=mode, flag=flag,
+                          variant=variant, site=site, proteome=str(proteome_path), queries=str(query_path),
+                          plants=plants, index_dir=index_dir(variant), repeats=args.repeats))
 
   if 'A' in tiers:
     for qs in QUERY_SETS:
@@ -432,21 +454,6 @@ def main():
           for mode in modes.split(','):
             for flag in ('off', 'on'):
               add(tier, f'epitopes-{n}', n, q, mode, flag, db(n)[0], qpath, plants=str(qpath) + '.plants.json')
-  if 'D' in tiers or 'E' in tiers:
-    qpath = queries(args.n_de, args.q_de)
-    plants = str(qpath) + '.plants.json'
-  if 'D' in tiers:
-    for mode in MODES:
-      for variant in ('shipped', 'per-length'):
-        add('D', f'epitopes-{args.n_de}', args.n_de, args.q_de, mode, 'on', db(args.n_de)[0], qpath, plants, variant)
-  if 'E' in tiers:
-    for floor in (2, 5, 8):
-      for mode in MODES:
-        add('E', f'epitopes-{args.n_de}', args.n_de, args.q_de, mode, 'on', db(args.n_de)[0], qpath, plants,
-            f'floor={floor}', floor)
-      for qs in QUERY_SETS:
-        for mode in MODES:
-          add('E', f'human/{qs}', 'human', qs, mode, 'on', human_path, query_set_paths[qs], None, f'floor={floor}', floor)
 
   with open(args.outdir / 'run-info.txt', 'w') as f:
     for k, v in info.items():
@@ -456,8 +463,17 @@ def main():
     for name, (path, digest) in data.items():
       f.write(f'data {name}: {digest}  {path}\n')
 
-  results_path = args.outdir / 'short-target-runs.tsv'
+  def child(cfg, timeout):
+    proc = subprocess.run([sys.executable, __file__, '--workdir', str(args.workdir), '--outdir', str(args.outdir),
+                           '--child', json.dumps(cfg)], capture_output=True, text=True, timeout=timeout, cwd=args.workdir)
+    line = next((ln for ln in proc.stdout.splitlines() if ln.startswith('RESULT ')), None)
+    if proc.returncode or not line:
+      return None, (proc.stderr.strip().splitlines() or ['?'])[-1][:300]
+    return json.loads(line[len('RESULT '):]), ''
+
+  results_path = args.outdir / 'final-runs.tsv'
   timed_out = set()
+  engines = {}
   with open(results_path, 'w', newline='') as out:
     w = csv.DictWriter(out, fieldnames=FIELDS, delimiter='\t', extrasaction='ignore')
     w.writeheader()
@@ -470,13 +486,10 @@ def main():
         continue
       t0 = time.perf_counter()
       try:
-        proc = subprocess.run([sys.executable, __file__, '--workdir', str(args.workdir), '--outdir', str(args.outdir),
-                               '--child', json.dumps(cfg)], capture_output=True, text=True, timeout=args.cap_min * 60)
-        line = next((ln for ln in proc.stdout.splitlines() if ln.startswith('RESULT ')), None)
-        if proc.returncode or not line:
-          row = {**base, 'status': 'error', 'note': (proc.stderr.strip().splitlines() or ['?'])[-1][:300]}
-        else:
-          row = {**base, **json.loads(line[len('RESULT '):])}
+        result, note = child(cfg, args.cap_min * 60)
+        row = {**base, **result} if result else {**base, 'status': 'error', 'note': note}
+        if result:
+          engines.setdefault(cfg['variant'], result.get('engine_sha256'))
       except subprocess.TimeoutExpired:
         row = {**base, 'status': 'timeout', 'note': f'over {args.cap_min:g} min'}
         if cfg['n_entries'] != 'human':
@@ -485,59 +498,82 @@ def main():
       out.flush()
       print(f'[{i}/{len(configs)}] {cfg["tier"]} {cfg["dataset"]} q={cfg["n_queries"]} {cfg["mode"]} '
             f'{cfg["flag"]} {cfg["variant"]}: {row["status"]} ({time.perf_counter() - t0:.1f}s)', flush=True)
+  with open(args.outdir / 'run-info.txt', 'a') as f:
+    for name, sha in engines.items():
+      f.write(f'engine {name}: {sha}\n')
 
   if 'O' in tiers:
+    name, site = args.variants[-1]
     n0, q0 = int(args.sizes_b.split(',')[0]), int(args.q_sizes.split(',')[-1])
-    with open(args.outdir / 'short-target-oracle.tsv', 'w', newline='') as out:
-      w = csv.DictWriter(out, fieldnames=['mode', 'queries', 'engine_rows', 'oracle_rows', 'false_rows',
-                                          'missed_rows'], delimiter='\t')
+    with open(args.outdir / 'final-oracle.tsv', 'w', newline='') as out:
+      w = csv.DictWriter(out, fieldnames=['variant', 'mode', 'queries', 'engine_rows', 'oracle_rows', 'false_rows',
+                                          'missed_rows', 'note'], delimiter='\t')
       w.writeheader()
       for mode in MODES:
         n = args.oracle_n if EDITS[mode][0] == 'mm' else max(1, args.oracle_n // 2)
-        r = run_oracle(queries(n0, q0), db(n0)[0], mode, n, args.workdir, args.threads)
+        spec = dict(queries_path=str(queries(n0, q0)), db_path=str(db(n0)[0]), mode=mode, n=n,
+                    index_dir=index_dir(f'{name}-oracle'), threads=args.threads)
+        r, note = child({'oracle': spec, 'site': site}, None)
+        r = {'variant': name, **(r or {'mode': mode, 'note': note})}
         w.writerow(r)
         out.flush()
-        print(f'oracle {mode}: {r}', flush=True)
+        print(f'oracle {name} {mode}: {r}', flush=True)
 
-  summarize(results_path, args.outdir)
+  summarize(results_path, args.outdir, [name for name, _ in args.variants])
 
 
-def summarize(results_path, outdir):
-  """Pair flag off/on rows into the table for Dan, checking forward rows are unchanged."""
+def summarize(results_path, outdir, variants):
+  """One line per config: each variant's time, and whether every variant returned the same
+  rows. Then the cost of the flag (on minus off) per variant, and forward rows unchanged."""
   with open(results_path) as f:
     rows = list(csv.DictReader(f, delimiter='\t'))
-  off = {(r['tier'], r['dataset'], r['n_queries'], r['mode']): r for r in rows
-         if r['flag'] == 'off' and r['status'] == 'ok'}
-  lines = ['tier\tdataset\tqueries\tmode\toff_s\ton_s\tadded_s\tadded_pct\treversed_s\trows_added\tnoise_rows'
-           '\tpeak_mb_on\tplanted_found\tforward_rows_unchanged']
-  for r in rows:
-    if r['flag'] != 'on' or r['variant'] != 'shipped' or r['status'] != 'ok' or r['tier'] in ('D', 'E'):
+  ok = {(r['tier'], r['dataset'], r['n_queries'], r['mode'], r['flag'], r['variant']): r
+        for r in rows if r['status'] == 'ok'}
+  configs = list(dict.fromkeys((r['tier'], r['dataset'], r['n_queries'], r['mode'], r['flag']) for r in rows))
+  ref = variants[0]
+  head = ['tier', 'dataset', 'queries', 'mode', 'flag']
+  for v in variants:
+    head += [f'{v}_s', f'{v}_reversed_s']
+  head += [f'{v}_vs_{ref}' for v in variants[1:]] + ['same_rows', 'hit_rows', 'planted_found']
+  lines = ['\t'.join(head)]
+  same_count = differ = 0
+  for c in configs:
+    got = [ok.get((*c, v)) for v in variants]
+    cells = list(c)
+    for g in got:
+      cells += [f"{float(g['total_s']):.3f}" if g else '', f"{float(g['reversed_s']):.3f}" if g and c[4] == 'on' else '']
+    for g in got[1:]:
+      cells.append(f"{float(got[0]['total_s']) / float(g['total_s']):.2f}x" if g and got[0] else '')
+    shas = {g['rows_sha256'] for g in got if g}
+    same = len(shas) == 1 and all(got)
+    same_count += same
+    differ += len(shas) > 1
+    last = got[-1] or {}
+    planted = f"{last.get('planted_found')}/{last.get('planted_in_budget')}" if last.get('planted_in_budget') else ''
+    cells += ['yes' if same else ('NO' if len(shas) > 1 else 'missing'), str(last.get('hit_rows', '')), planted]
+    lines.append('\t'.join(cells))
+
+  lines += ['', 'tier\tdataset\tqueries\tmode\tvariant\toff_s\ton_s\tadded_s\trows_added\tnoise_rows\tforward_rows_unchanged']
+  for c in configs:
+    if c[4] != 'on':
       continue
-    o = off.get((r['tier'], r['dataset'], r['n_queries'], r['mode']))
-    on_s = float(r['total_s'])
-    off_s = float(o['total_s']) if o else float('nan')
-    planted = f"{r['planted_found']}/{r['planted_in_budget']}" if r['planted_in_budget'] else ''
-    lines.append(f"{r['tier']}\t{r['dataset']}\t{r['n_queries']}\t{r['mode']}\t{off_s:.3f}\t{on_s:.3f}"
-                 f"\t{on_s - off_s:.3f}\t{100 * (on_s - off_s) / off_s:.1f}\t{float(r['reversed_s']):.3f}"
-                 f"\t{r['added_rows']}\t{r['noise_rows']}\t{float(r['peak_mb']):.0f}\t{planted}"
-                 f"\t{(o['hit_rows'] == r['forward_rows']) if o else ''}")
-  lines.append('')
-  lines.append('tier\tdataset\tqueries\tmode\tvariant\ton_s\treversed_s\trows_added\tnoise_rows\tplanted_found')
-  for r in rows:
-    if r['tier'] in ('D', 'E') and r['status'] == 'ok':
-      planted = f"{r['planted_found']}/{r['planted_in_budget']}" if r['planted_in_budget'] else ''
-      lines.append(f"{r['tier']}\t{r['dataset']}\t{r['n_queries']}\t{r['mode']}\t{r['variant']}"
-                   f"\t{float(r['total_s']):.3f}\t{float(r['reversed_s']):.3f}\t{r['added_rows']}"
-                   f"\t{r['noise_rows']}\t{planted}")
+    for v in variants:
+      on, off = ok.get((*c, v)), ok.get((*c[:4], 'off', v))
+      if not on or not off:
+        continue
+      lines.append(f"{c[0]}\t{c[1]}\t{c[2]}\t{c[3]}\t{v}\t{float(off['total_s']):.3f}\t{float(on['total_s']):.3f}"
+                   f"\t{float(on['total_s']) - float(off['total_s']):.3f}\t{on['added_rows']}\t{on['noise_rows']}"
+                   f"\t{off['hit_rows'] == on['forward_rows']}")
   lines.append('')
   lines.append(f'# configs: {len(rows)}, ok: {sum(r["status"] == "ok" for r in rows)}, errors: '
                f'{sum(r["status"] == "error" for r in rows)}, timeouts: {sum(r["status"] == "timeout" for r in rows)}, '
                f'skipped: {sum(r["status"] == "skipped" for r in rows)}')
+  lines.append(f'# same rows in every variant: {same_count} of {len(configs)} configs; rows differ: {differ}')
   for r in rows:
     if r['status'] in ('error', 'timeout'):
       lines.append(f"# {r['status']}: {r['tier']} {r['dataset']} q={r['n_queries']} {r['mode']} {r['flag']} "
                    f"{r['variant']}: {r['note']}")
-  (outdir / 'short-target-summary.tsv').write_text('\n'.join(lines) + '\n')
+  (outdir / 'final-summary.tsv').write_text('\n'.join(lines) + '\n')
 
 
 if __name__ == '__main__':
