@@ -290,3 +290,11 @@ def test_counts_say_where_an_unsearchable_query_went(tmp_path, capsys):
   fasta = write_proteome(tmp_path, proteins)
   search(fasta, tmp_path, [proteins[0][:9], 'AB CD'], counts_only=True)
   assert 'cannot be searched and have no rows in the counts' in capsys.readouterr().out
+
+
+def test_a_search_creates_a_missing_index_folder(tmp_path):
+  proteins, _ = corpus(9)
+  fasta = write_proteome(tmp_path, proteins)
+  df = Matcher(query=[proteins[0][:9]], proteome_file=str(fasta),
+               preprocessed_files_path=str(tmp_path / 'new' / 'indexes')).match()
+  assert df['Matched Sequence'].is_not_null().any()

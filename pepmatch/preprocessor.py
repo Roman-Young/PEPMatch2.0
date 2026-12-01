@@ -57,6 +57,7 @@ def build_index(fasta, k, path):
   if orphan:
     print(f'Warning: {fasta} has {orphan} sequence line(s) before its first ">" header; '
           f'they belong to no protein and are left out of the index.')
+  os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)   # a Matcher may name a new folder
   rs_preprocess(str(fasta), k, str(path))
   record_source(path, fasta)
 
