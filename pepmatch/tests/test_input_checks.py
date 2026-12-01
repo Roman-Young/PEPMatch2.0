@@ -247,3 +247,25 @@ def test_the_cli_accepts_a_custom_proteome_name(tmp_path, monkeypatch):
   run_matcher()
   assert pl.read_csv(f'{out}.csv')['Protein ID'].to_list() == ['P11111.1']
   assert sorted(p.name for p in tmp_path.glob('*.pepidx')) == ['custom_5mers.pepidx']
+
+
+@pytest.mark.parametrize('mode', [dict(), dict(max_mismatches=1), dict(max_indels=1), dict(best_match=True),
+                                  dict(short_targets=True)])
+def test_an_unsearchable_query_keeps_its_place_in_query_order(tmp_path, mode):
+  # Its miss row sits where the query was given, like any other miss, not after every other row.
+  queries = ['', 'MKTAYIAKQ', 'A B', 'GGGGGGGGG', 'MKTAYIAKQ', '']
+  df = search(proteome(tmp_path), tmp_path, queries, **mode)
+  assert df['Query ID'].to_list() == ['1', '2', '3', '4', '5', '6']
+  assert df['Query Sequence'].to_list() == queries
+
+
+@pytest.mark.parametrize('mode', [dict(), dict(max_mismatches=1), dict(short_targets=True)])
+def test_a_fasta_header_in_a_txt_query_is_a_miss_with_a_warning(tmp_path, capsys, mode):
+  # A FASTA saved as .txt: the header line is set aside instead of breaking the short-target
+  # search's queries file (it used to raise IndexError there).
+  query = tmp_path / 'q.txt'
+  query.write_text('>P1\nMKTAYIAKQ\n')
+  df = search(proteome(tmp_path), tmp_path, str(query), **mode)
+  assert df['Query Sequence'].to_list() == ['>P1', 'MKTAYIAKQ']
+  assert df['Matched Sequence'].to_list() == [None, 'MKTAYIAKQ']
+  assert "contains '>'" in capsys.readouterr().out

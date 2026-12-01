@@ -326,21 +326,26 @@ class Matcher:
     ]
 
   def _set_aside_unsearchable(self):
-    """Remove the linear queries that cannot be searched -- empty, containing whitespace, or
-    an epitope with a negative position -- and warn about them. They are reported as misses
-    instead of stopping the run."""
+    """Remove the linear queries that cannot be searched -- empty, containing whitespace or
+    '>', or an epitope with a negative position -- and warn about them. They are reported as
+    misses instead of stopping the run. Each also records how many searchable queries came
+    before it, so its miss row can go back in its place."""
     searchable, unsearchable = [], []
     for qid, seq in self.query:
       if (qid, seq) in self._negative_epitopes:
-        unsearchable.append((qid, seq, 'lists a negative position (positions are 1-based)'))
+        reason = 'lists a negative position (positions are 1-based)'
       elif seq.split() != [seq]:   # empty, or whitespace anywhere
-        unsearchable.append((qid, seq, 'is empty or contains whitespace'))
+        reason = 'is empty or contains whitespace'
+      elif '>' in seq:   # a FASTA header in a .txt query file
+        reason = "contains '>' (a FASTA header in a .txt file?)"
       else:
         searchable.append((qid, seq))
+        continue
+      unsearchable.append((qid, seq, reason, len(searchable)))
     if unsearchable:
       fate = 'have no rows in the counts' if self.counts_only else 'are reported as misses'
       print(f'Warning: {len(unsearchable)} query(s) cannot be searched and {fate}:')
-      for qid, seq, reason in unsearchable[:10]:
+      for qid, seq, reason, _ in unsearchable[:10]:
         print(f'  {qid} ({seq!r}) {reason}')
       if len(unsearchable) > 10:
         print(f'  ... and {len(unsearchable) - 10} more')
@@ -359,13 +364,32 @@ class Matcher:
     return pl.concat([empty, misses], how='diagonal_relaxed').select(empty.columns)
 
   def _add_unsearchable_misses(self, df):
-    """`df` with a miss row for each query _set_aside_unsearchable removed."""
+    """`df` with a miss row for each query _set_aside_unsearchable removed, each in its place
+    in query order."""
     if not self.unsearchable:
       return df
-    misses = self._miss_rows([(q, s) for q, s, _ in self.unsearchable], self.max_indels > 0)
+    misses = self._miss_rows([(q, s) for q, s, _, _ in self.unsearchable], self.max_indels > 0)
     if self.short_targets:
       misses = self._with_null_span(misses, self.max_indels > 0)
-    return pl.concat([df, misses], how='vertical_relaxed') if df.width else misses
+    if not df.height:
+      return misses
+
+    # The rows of `df` come query by query, at least one each, so a new (ID, sequence) pair
+    # starts the next query's run (identical neighbouring queries share one, as in
+    # _merge_short_targets). Forward rows sort at 2 * run; a miss goes at 2 * run - 1, just
+    # before the run of the first searchable query after it, or after the last run.
+    runs, run = [], -1
+    for i, query in enumerate(self.query):
+      run += i == 0 or query != self.query[i - 1]
+      runs.append(run)
+    same = pl.struct('Query ID', 'Query Sequence')
+    df = df.with_columns(_order=(same.ne_missing(same.shift(1)).cum_sum().cast(pl.Int64) - 1) * 2)
+    if df['_order'].max() != 2 * runs[-1]:   # not one run per query: keep the misses last
+      return pl.concat([df.drop('_order'), misses], how='vertical_relaxed')
+    order = [2 * runs[before] - 1 if before < len(runs) else 2 * runs[-1] + 1
+             for _, _, _, before in self.unsearchable]
+    misses = misses.with_columns(pl.Series('_order', order, dtype=pl.Int64))
+    return pl.concat([df, misses], how='vertical_relaxed').sort('_order', maintain_order=True).drop('_order')
 
   def index_ks(self):
     """Every k this search reads an index for (discontinuous epitopes use the 2-mer index)."""
