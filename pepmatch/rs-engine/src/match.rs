@@ -765,22 +765,31 @@ fn check_slots(pepidx_paths: &[String], peptides: usize, slots: &Option<Vec<u8>>
     Ok(())
 }
 
-/// `search(i)` for every peptide i, returned in query order. The searches run grouped by slot,
-/// so the workers read one index at a time: interleaving four indexes cost about 6% on a
-/// mixed-length 2-mismatch search of human.
+/// `search(i)` for every peptide i, returned in query order. Each slot's peptides get their
+/// own parallel pass, one index at a time, as when each k was a separate call: a single pass
+/// over every peptide sorted by slot ran a mixed-length 2-mismatch search of human 1.6x slower,
+/// and one interleaving the indexes 6% slower.
 fn in_query_order<T, F>(n: usize, slots: &Option<Vec<u8>>, search: F) -> Vec<Vec<T>>
 where
     T: Send,
     F: Fn(usize) -> Vec<T> + Sync,
 {
-    let mut order: Vec<usize> = (0..n).collect();
-    if slots.is_some() {
-        order.sort_by_key(|&i| slot_of(slots, i));   // stable: query order within a slot
+    let Some(s) = slots else {
+        return (0..n).into_par_iter().map(&search).collect();
+    };
+    let mut by_slot: Vec<Vec<usize>> = Vec::new();
+    for (i, &slot) in s.iter().enumerate() {
+        if by_slot.len() <= slot as usize {
+            by_slot.resize_with(slot as usize + 1, Vec::new);
+        }
+        by_slot[slot as usize].push(i);
     }
-    let found: Vec<Vec<T>> = order.par_iter().map(|&i| search(i)).collect();
     let mut by_position: Vec<Vec<T>> = (0..n).map(|_| Vec::new()).collect();
-    for (i, rows) in order.into_iter().zip(found) {
-        by_position[i] = rows;
+    for members in by_slot {
+        let found: Vec<Vec<T>> = members.par_iter().map(|&i| search(i)).collect();
+        for (i, rows) in members.into_iter().zip(found) {
+            by_position[i] = rows;
+        }
     }
     by_position
 }
