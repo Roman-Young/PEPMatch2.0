@@ -118,9 +118,9 @@ def test_reading_only_the_hit_proteins_gives_the_frame_reading_every_protein_giv
   captured = []
   to_dataframe = Matcher._to_dataframe
 
-  def capture(self, cols, pepidx_path, is_indels=False):
-    captured.append((self, cols, pepidx_path, is_indels))
-    return to_dataframe(self, cols, pepidx_path, is_indels)
+  def capture(self, cols, pepidx_paths, is_indels=False, row_slots=None):
+    captured.append((self, cols, pepidx_paths, is_indels, row_slots))
+    return to_dataframe(self, cols, pepidx_paths, is_indels, row_slots)
 
   monkeypatch.setattr(Matcher, '_to_dataframe', capture)
   Matcher(proteome_file=DATA / 'proteome.fasta', preprocessed_files_path=str(tmp_path), **SEARCHES[scenario]).match()
@@ -128,10 +128,10 @@ def test_reading_only_the_hit_proteins_gives_the_frame_reading_every_protein_giv
   assert captured
 
   hits = 0
-  for matcher, cols, pepidx_path, is_indels in captured:
-    hit_proteins_only = matcher._to_dataframe(cols, pepidx_path, is_indels)
+  for matcher, cols, pepidx_paths, is_indels, row_slots in captured:
+    hit_proteins_only = matcher._to_dataframe(cols, pepidx_paths, is_indels, row_slots)
     monkeypatch.setattr(matcher_module, 'rs_metadata', lambda path, protein_nums=None: rs_metadata(path))
-    every_protein = matcher._to_dataframe(cols, pepidx_path, is_indels)
+    every_protein = matcher._to_dataframe(cols, pepidx_paths, is_indels, row_slots)
     monkeypatch.undo()
     plt.assert_frame_equal(hit_proteins_only, every_protein)
     hits += hit_proteins_only['Protein ID'].is_not_null().sum()

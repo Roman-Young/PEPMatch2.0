@@ -387,7 +387,7 @@ def test_indel2_partition_is_result_invariant(tmp_path):
 
   single_table = tmp_path / 'single_2mers.pepidx'
   rs_preprocess(str(proteome_path), 2, str(single_table))
-  _, qseq, matched, protein, _, _, start, _ = rs_indel_match(str(single_table), [(q, q) for q in queries], 2)
+  _, qseq, matched, protein, _, _, start, _ = rs_indel_match([str(single_table)], [(q, q) for q in queries], 2)[0]
   single_rows = {(q, f'P{p}.1', hit, s) for q, hit, p, s in zip(qseq, matched, protein, start) if hit is not None}
 
   assert split_rows and split_rows == single_rows

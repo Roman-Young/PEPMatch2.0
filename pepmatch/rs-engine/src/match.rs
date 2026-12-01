@@ -721,23 +721,69 @@ fn indel_search_peptide(
     }
 }
 
-// Entry points called from lib.rs. Each opens the index once and fans queries out over rayon;
-// the index is shared immutably, so no synchronization is needed.
-pub(crate) fn run_indel(
-    pepidx_path: &str,
-    peptides: Vec<(String, String)>,
-    indels_allowed: usize,
-) -> Columns {
-    let index = PepIndex::open(pepidx_path);
+// Entry points called from lib.rs. A search reads one index per k: `slots[i]` picks the index
+// (a position in `pepidx_paths`) peptide i is searched against, or every peptide uses the first
+// when it is None. Every index is opened once and shared immutably across the rayon workers.
+// Rows come back in the order of `peptides`, each peptide's rows together, with the slot that
+// found each row, since protein numbers are that index's own FASTA ordinals.
+fn open_all(pepidx_paths: &[String]) -> Vec<PepIndex> {
+    pepidx_paths.iter().map(|path| PepIndex::open(path)).collect()
+}
 
-    let records: Vec<HitRecord> = peptides
+fn slot_of(slots: &Option<Vec<u8>>, i: usize) -> u8 {
+    slots.as_ref().map_or(0, |s| s[i])
+}
+
+fn check_slots(pepidx_paths: &[String], peptides: usize, slots: &Option<Vec<u8>>) -> Result<(), String> {
+    if pepidx_paths.is_empty() {
+        return Err("no index to search".to_string());
+    }
+    if let Some(s) = slots {
+        if s.len() != peptides {
+            return Err(format!("{} slots for {} peptides", s.len(), peptides));
+        }
+        if let Some(&bad) = s.iter().find(|&&slot| slot as usize >= pepidx_paths.len()) {
+            return Err(format!("slot {} but only {} index(es)", bad, pepidx_paths.len()));
+        }
+    }
+    Ok(())
+}
+
+fn search_all<F>(
+    pepidx_paths: &[String],
+    peptides: &[(String, String)],
+    slots: &Option<Vec<u8>>,
+    search: F,
+) -> Result<SlotColumns, String>
+where
+    F: Fn(&str, &str, &PepIndex) -> Vec<HitRecord> + Sync,
+{
+    check_slots(pepidx_paths, peptides.len(), slots)?;
+    let indexes = open_all(pepidx_paths);
+    let rows: Vec<(u8, HitRecord)> = peptides
         .par_iter()
-        .flat_map_iter(|(query_id, peptide)| {
-            indel_search_peptide(query_id, peptide, indels_allowed, &index).into_iter()
+        .enumerate()
+        .flat_map_iter(|(i, (query_id, peptide))| {
+            let slot = slot_of(slots, i);
+            search(query_id, peptide, &indexes[slot as usize]).into_iter().map(move |r| (slot, r))
         })
         .collect();
+    let (row_slots, records): (Vec<u8>, Vec<HitRecord>) = rows.into_iter().unzip();
+    Ok((unzip_records(records), row_slots))
+}
 
-    unzip_records(records)
+// The slots come back to Python as bytes, one per row, which polars reads as UInt8.
+pub(crate) type SlotColumns = (Columns, Vec<u8>);
+
+pub(crate) fn run_indel(
+    pepidx_paths: Vec<String>,
+    peptides: Vec<(String, String)>,
+    indels_allowed: usize,
+    slots: Option<Vec<u8>>,
+) -> Result<SlotColumns, String> {
+    search_all(&pepidx_paths, &peptides, &slots, |query_id, peptide, index| {
+        indel_search_peptide(query_id, peptide, indels_allowed, index)
+    })
 }
 
 pub(crate) fn run_metadata(pepidx_path: &str, protein_nums: Option<Vec<u32>>) -> Result<MetaColumns, String> {
@@ -745,16 +791,15 @@ pub(crate) fn run_metadata(pepidx_path: &str, protein_nums: Option<Vec<u32>>) ->
     metadata_columns(&index, protein_nums)
 }
 
-pub(crate) fn run(pepidx_path: &str, peptides: Vec<(String, String)>, max_mismatches: usize) -> Columns {
-    let index = PepIndex::open(pepidx_path);
-    let k = index.k;
-    let records: Vec<HitRecord> = peptides
-        .par_iter()
-        .flat_map_iter(|(query_id, peptide)| {
-            search_peptide(query_id, peptide, k, max_mismatches, &index).into_iter()
-        })
-        .collect();
-    unzip_records(records)
+pub(crate) fn run(
+    pepidx_paths: Vec<String>,
+    peptides: Vec<(String, String)>,
+    max_mismatches: usize,
+    slots: Option<Vec<u8>>,
+) -> Result<SlotColumns, String> {
+    search_all(&pepidx_paths, &peptides, &slots, |query_id, peptide, index| {
+        search_peptide(query_id, peptide, index.k, max_mismatches, index)
+    })
 }
 
 // ── Counts-only path: same matching, tallies per mismatch level instead of materializing
@@ -781,13 +826,20 @@ fn count_peptide(query_id: &str, peptide: &str, k: usize, max_mismatches: usize,
     out
 }
 
-pub(crate) fn run_counts(pepidx_path: &str, peptides: Vec<(String, String)>, max_mismatches: usize) -> CountColumns {
-    let index = PepIndex::open(pepidx_path);
-    let k = index.k;
+pub(crate) fn run_counts(
+    pepidx_paths: Vec<String>,
+    peptides: Vec<(String, String)>,
+    max_mismatches: usize,
+    slots: Option<Vec<u8>>,
+) -> Result<CountColumns, String> {
+    check_slots(&pepidx_paths, peptides.len(), &slots)?;
+    let indexes = open_all(&pepidx_paths);
     let rows: Vec<(String, String, i64, u64)> = peptides
         .par_iter()
-        .flat_map_iter(|(query_id, peptide)| {
-            count_peptide(query_id, peptide, k, max_mismatches, &index).into_iter()
+        .enumerate()
+        .flat_map_iter(|(i, (query_id, peptide))| {
+            let index = &indexes[slot_of(&slots, i) as usize];
+            count_peptide(query_id, peptide, index.k, max_mismatches, index).into_iter()
         })
         .collect();
     let n = rows.len();
@@ -801,5 +853,5 @@ pub(crate) fn run_counts(pepidx_path: &str, peptides: Vec<(String, String)>, max
         mm.push(c);
         cnt.push(d);
     }
-    (qid, qseq, mm, cnt)
+    Ok((qid, qseq, mm, cnt))
 }

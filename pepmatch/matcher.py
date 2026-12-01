@@ -1,5 +1,6 @@
 import os
 import re
+from collections import Counter
 import polars as pl
 from pathlib import Path
 from Bio import SeqIO
@@ -327,7 +328,7 @@ class Matcher:
 
   def _miss_rows(self, queries, is_indels=False):
     """A results frame of miss rows for (id, sequence) `queries`, as the engine reports them."""
-    empty = self._to_dataframe(tuple([] for _ in range(8)), None, is_indels)
+    empty = self._to_dataframe(tuple([] for _ in range(8)), [], is_indels)
     misses = pl.DataFrame(
       {'Query ID': [q for q, _ in queries], 'Query Sequence': [s for _, s in queries]},
       schema={'Query ID': pl.Utf8, 'Query Sequence': pl.Utf8},
@@ -367,7 +368,7 @@ class Matcher:
         (qid, residues) for qid, residues in self.discontinuous_epitopes.items()
       ]
       results = rs_discontinuous(pepidx_path, epitopes, self.max_mismatches)
-      discontinuous_df = self._to_dataframe(results, pepidx_path)
+      discontinuous_df = self._to_dataframe(results, [pepidx_path])
 
     dfs = [d for d in [linear_df, discontinuous_df] if d.height > 0]
     df = pl.concat(dfs, how="vertical_relaxed") if dfs else linear_df
@@ -379,37 +380,30 @@ class Matcher:
       return _return_dataframe(df, self.output_format)
     output_matches(df, self.output_format, self.output_name)
 
-  def _groups(self, queries, edits):
-    """`queries` split by the k each is searched at, smallest k first."""
-    groups = {}
-    for query in queries:
-      groups.setdefault(k_for(len(query[1]), edits), []).append(query)
-    return sorted(groups.items())
+  def _slots(self, queries, edits, action='Searching'):
+    """The indexes `queries` are searched against, one per k, and for each query the position
+    of its index in that list: what rs_match and its siblings take to search every query at its
+    own k in one call."""
+    k_of_length = {length: k_for(length, edits) for length in {len(seq) for _, seq in queries}}
+    ks = sorted(set(k_of_length.values()))
+    slot_of_k = {k: slot for slot, k in enumerate(ks)}
+    slots = [slot_of_k[k_of_length[len(seq)]] for _, seq in queries]
+    paths = [self._index(k) for k in ks]
+    per_k = Counter(slots)
+    for slot, k in enumerate(ks):
+      print(f"{action} {per_k[slot]} peptides against {self.proteome_name} (k={k}, "
+            f"{'max_indels' if self.max_indels > 0 else 'max_mismatches'}={edits})...")
+    return paths, slots
 
-  def _search_groups(self, queries, edits, is_indels=False):
-    """Search each peptide at its own k and return one results frame per k. Each frame is
-    labeled from the index that found its hits: protein numbers are that index's own FASTA
-    ordinals, so another group's index could name the wrong protein."""
-    frames = []
-    for k, group in self._groups(queries, edits):
-      pepidx_path = self._index(k)
-      print(f"Searching {len(group)} peptides against {self.proteome_name} "
-            f"(k={k}, {'max_indels' if is_indels else 'max_mismatches'}={edits})...")
-      if is_indels:
-        results = rs_indel_match(pepidx_path, group, edits)
-      else:
-        results = rs_match(pepidx_path, group, edits)
-      frames.append(self._to_dataframe(results, pepidx_path, is_indels))
-    return frames
-
-  def _in_query_order(self, frames):
-    """The groups' frames as one, rows in the order the queries were given. Query IDs are
-    still positions. vertical_relaxed lets an all-miss group's null columns stack under
-    another group's String columns."""
-    df = pl.concat(frames, how='vertical_relaxed')
-    if len(frames) > 1:
-      df = df.sort(pl.col('Query ID').cast(pl.Int64), maintain_order=True)
-    return df
+  def _search_peptides(self, queries, edits, is_indels=False):
+    """Search each of (id, sequence) `queries` at its own k, in one engine call, and return the
+    results frame, rows in query order."""
+    if not queries:
+      return self._miss_rows([], is_indels)
+    paths, slots = self._slots(queries, edits)
+    search = rs_indel_match if is_indels else rs_match
+    cols, row_slots = search(paths, queries, edits, slots)
+    return self._to_dataframe(cols, paths, is_indels, row_slots)
 
   def _with_query_ids(self, df):
     """`df` with the positional Query IDs replaced by the real ones."""
@@ -425,7 +419,7 @@ class Matcher:
     is_indels = self.max_indels > 0
     edits = self.max_indels if is_indels else self.max_mismatches
     self._recall_warning(edits)
-    df = self._with_query_ids(self._in_query_order(self._search_groups(self._positional_query(), edits, is_indels)))
+    df = self._search_peptides(self.query, edits, is_indels)
     if is_indels:
       df = df.with_columns(pl.col('Matched Sequence', 'Indel Positions').cast(pl.Utf8))
     return df
@@ -438,13 +432,9 @@ class Matcher:
       return pl.DataFrame(schema=schema)
     edits = self.max_mismatches
     self._recall_warning(edits)
-    frames = []
-    for k, group in self._groups(self._positional_query(), edits):
-      pepidx_path = self._index(k)
-      print(f"Counting {len(group)} peptides against {self.proteome_name} (k={k}, max_mismatches={edits})...")
-      qid, qseq, mm, count = rs_match_counts(pepidx_path, group, edits)
-      frames.append(pl.DataFrame({'Query ID': qid, 'Query Sequence': qseq, 'Mismatches': mm, 'Count': count}, schema=schema))
-    return self._with_query_ids(self._in_query_order(frames))
+    paths, slots = self._slots(self.query, edits, action='Counting')
+    qid, qseq, mm, count = rs_match_counts(paths, self.query, edits, slots)
+    return pl.DataFrame({'Query ID': qid, 'Query Sequence': qseq, 'Mismatches': mm, 'Count': count}, schema=schema)
 
   def _recall_warning(self, edits):
     """Warn about peptides too short for the seed guarantee: below 2 * (edits + 1) residues
@@ -490,10 +480,9 @@ class Matcher:
           exhausted.append((qid, seq))
       matched = set()
       for max_mm, peptides in sorted(by_budget.items()):
-        for frame in self._search_groups(peptides, max_mm):
-          hits = frame.filter(pl.col('Matched Sequence').is_not_null())
-          frames.append(hits)
-          matched.update(hits['Query ID'])
+        hits = self._search_peptides(peptides, max_mm).filter(pl.col('Matched Sequence').is_not_null())
+        frames.append(hits)
+        matched.update(hits['Query ID'])
       if exhausted:   # no budget left: reported as misses
         frames.append(self._miss_rows(exhausted))
       remaining = [(qid, seq) for qid, seq in remaining if qid not in matched and round_number < len(budgets[qid])]
@@ -609,14 +598,15 @@ class Matcher:
       'Protein Existence Level','Gene Priority','SwissProt Reviewed',
     ]
 
-  def _to_dataframe(self, cols, pepidx_path, is_indels=False):
+  def _to_dataframe(self, cols, pepidx_paths, is_indels=False, row_slots=None):
     """Build the results frame from the columnar Rust output, joining protein metadata
-    from `pepidx_path` once instead of cloning it into every hit row. Only the proteins
-    the search hit are read, and the join keeps the hits' row order. rs_indel_match
-    reuses the mismatch slot for its edit count, so only the column name differs by
-    mode; indel positions are derived here from (query, matched) rather than in Rust,
-    once per distinct pair since a matched peptide often recurs across proteins, and
-    miss rows stay null."""
+    once instead of cloning it into every hit row. Each row is labeled from the index that
+    found it, `pepidx_paths[row_slots[i]]` (the first when row_slots is None): protein numbers
+    are that index's own FASTA ordinals. Only the proteins the search hit are read, and the
+    join keeps the hits' row order. rs_indel_match reuses the mismatch slot for its edit
+    count, so only the column name differs by mode; indel positions are derived here from
+    (query, matched) rather than in Rust, once per distinct pair since a matched peptide
+    often recurs across proteins, and miss rows stay null."""
     qid, qseq, matched, pnum, mm, mutated, istart, iend = cols
 
     edit_col = 'Indels' if is_indels else 'Mismatches'
@@ -651,9 +641,20 @@ class Matcher:
       'Index end': pl.Series(iend, dtype=pl.Int64),
     })
 
-    hit_proteins = base.get_column('protein_num').drop_nulls().unique().to_list()
-    metadata = self._metadata_table(pepidx_path, hit_proteins)
-    df = base.join(metadata, on='protein_num', how='left', maintain_order='left').drop('protein_num')
+    if len(pepidx_paths) > 1:
+      base = base.with_columns(slot=pl.Series(row_slots, dtype=pl.UInt8))
+      hits = base.filter(pl.col('protein_num').is_not_null())
+      metadata = pl.concat([
+        self._metadata_table(pepidx_paths[slot], group['protein_num'].unique().to_list())
+          .with_columns(slot=pl.lit(slot, dtype=pl.UInt8))
+        for (slot,), group in hits.group_by('slot')
+      ] or [self._metadata_table(pepidx_paths[0], []).with_columns(slot=pl.lit(0, dtype=pl.UInt8))])
+      keys = ['slot', 'protein_num']
+    else:
+      hit_proteins = base.get_column('protein_num').drop_nulls().unique().to_list()
+      metadata = self._metadata_table(pepidx_paths[0], hit_proteins)
+      keys = ['protein_num']
+    df = base.join(metadata, on=keys, how='left', maintain_order='left').drop(keys)
 
     if self.sequence_version:
       df = df.with_columns(

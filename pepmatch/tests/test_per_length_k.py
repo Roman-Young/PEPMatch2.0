@@ -2,6 +2,7 @@
 whatever else is in the batch. These tests pin the rule, that a mixed batch returns exactly
 what its queries return alone and in the order given, and that best match's budgets keep
 the recall guarantee."""
+import itertools
 import random
 
 import polars as pl
@@ -173,3 +174,69 @@ def test_the_benchmark_hook_builds_every_index_its_search_reads(tmp_path, monkey
   capsys.readouterr()
   assert len(bench.search()) >= len(queries)
   assert 'No preprocessed file' not in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# One engine call for every k: each peptide goes to the index of its own k
+# ---------------------------------------------------------------------------
+
+def test_the_engine_searches_each_peptide_against_its_slots_index_and_keeps_query_order(tmp_path):
+  from pepmatch import Preprocessor
+  from pepmatch._rs import rs_match, rs_match_counts, rs_indel_match
+  proteins, _ = corpus(4)
+  fasta = write_proteome(tmp_path, proteins)
+  pre = Preprocessor(str(fasta), preprocessed_files_path=str(tmp_path))
+  paths = [pre.index_path(k) for k in (2, 5)]
+  for k in (2, 5):
+    pre.preprocess(k)
+  peptides = [('a', proteins[0][:12]), ('b', proteins[1][:3]), ('a', proteins[2][5:17]), ('c', 'WWWWWWWWWWWW')]
+  slots = [1, 0, 1, 1]
+  cols, row_slots = rs_match(paths, peptides, 0, slots)
+  # rows come back peptide by peptide, in the order given, duplicate IDs and all
+  assert [q for q, _ in itertools.groupby(zip(cols[0], cols[1]))] == peptides
+  assert [s for s, _ in itertools.groupby(row_slots)] == [1, 0, 1]
+  # each slot's rows are exactly what that index alone returns for that peptide
+  for slot, path in enumerate(paths):
+    mine = [p for p, s in zip(peptides, slots) if s == slot]
+    alone = rs_match([path], mine, 0)[0]
+    assert [tuple(c[i] for c in cols) for i, s in enumerate(row_slots) if s == slot] == list(zip(*alone))
+  assert list(rs_match([paths[1]], peptides[:1], 0)[1]) == [0]   # no slots: every peptide to the first index
+  qid, qseq, mm, count = rs_match_counts(paths, peptides, 1, slots)
+  # one row per mismatch level with a hit, peptide by peptide in the order given (c hits nothing)
+  assert [q for q, _ in itertools.groupby(zip(qid, qseq))] == peptides[:3]
+  assert len(rs_indel_match(paths, peptides, 1, slots)) == 2
+
+
+@pytest.mark.parametrize('slots, problem', [([0, 1], '2 slots for 1 peptides'), ([2], 'slot 2 but only 2 index')])
+def test_the_engine_refuses_slots_that_name_no_index(tmp_path, slots, problem):
+  from pepmatch import Preprocessor
+  from pepmatch._rs import rs_match
+  proteins, _ = corpus(5)
+  fasta = write_proteome(tmp_path, proteins)
+  pre = Preprocessor(str(fasta), preprocessed_files_path=str(tmp_path))
+  for k in (2, 3):
+    pre.preprocess(k)
+  with pytest.raises(ValueError, match=problem):
+    rs_match([pre.index_path(2), pre.index_path(3)], [('a', proteins[0][:8])], 0, slots)
+  with pytest.raises(ValueError, match='no index'):
+    rs_match([], [('a', proteins[0][:8])], 0)
+
+
+def test_a_mixed_batch_labels_each_row_from_the_index_that_found_it(tmp_path):
+  # Protein numbers are each index's own FASTA ordinals. The k=4 index is built while Alpha is
+  # protein 1, then the FASTA is reordered and the k=5 index built with Beta first. The 8-mer
+  # (k=4) and the 15-mer (k=5) both lie only in Alpha, so neither may be labeled Beta.
+  alpha, beta = 'MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ', 'WWDDWWDDWWDDHHCCHHCCHHCCMMNNMMNN'
+  fasta = tmp_path / 'proteome.fasta'
+  records = {'alpha': f'>sp|PA0001|A_HUMAN Alpha OS=Homo sapiens OX=9606 GN=AAA PE=1 SV=1\n{alpha}\n',
+             'beta': f'>sp|PB0001|B_HUMAN Beta OS=Homo sapiens OX=9606 GN=BBB PE=1 SV=1\n{beta}\n'}
+  from pepmatch import Preprocessor
+  fasta.write_text(records['alpha'] + records['beta'])
+  Preprocessor(str(fasta), preprocessed_files_path=str(tmp_path)).preprocess(4)
+  fasta.write_text(records['beta'] + records['alpha'])
+  # Without its source record the stale k=4 index is kept: same protein count and length.
+  (tmp_path / 'proteome_4mers.pepidx.source').unlink()
+  df = search(fasta, tmp_path, [alpha[:8], alpha[10:25]], max_mismatches=1)
+  hits = df.filter(pl.col('Mismatches') == 0)
+  assert hits['Query Sequence'].to_list() == [alpha[:8], alpha[10:25]]
+  assert set(hits['Protein ID']) == {'PA0001.1'} and set(hits['Gene']) == {'AAA'}
