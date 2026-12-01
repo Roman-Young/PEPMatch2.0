@@ -262,6 +262,7 @@ class Matcher:
     self.sequence_version = sequence_version
     self.counts_only = counts_only
     self.short_targets = short_targets
+    self._ready_indexes = {}
     self.output_name = output_name or 'PEPMatch_results'
 
     self.query = self._parse_query(query)
@@ -337,7 +338,8 @@ class Matcher:
       else:
         searchable.append((qid, seq))
     if unsearchable:
-      print(f'Warning: {len(unsearchable)} query(s) cannot be searched and are reported as misses:')
+      fate = 'have no rows in the counts' if self.counts_only else 'are reported as misses'
+      print(f'Warning: {len(unsearchable)} query(s) cannot be searched and {fate}:')
       for qid, seq, reason in unsearchable[:10]:
         print(f'  {qid} ({seq!r}) {reason}')
       if len(unsearchable) > 10:
@@ -506,7 +508,7 @@ class Matcher:
       for k, lo, hi in groups:
         queries_index = os.path.join(tmp, f'queries_{k}mers.pepidx')
         rs_preprocess(queries_fasta, k, queries_index)
-        cols = rs_short_target_match(pepidx_path, queries_index, lo, hi, k, edits, is_indels)
+        cols = rs_short_target_match(pepidx_path, queries_index, lo, hi, edits, is_indels)
         for t_num, t_seq, win, q_num, n, qs, qe in zip(*cols):
           query_id, query_seq = self.query[q_num - 1]
           # An entry as long as the query is the forward search's to find.
@@ -549,10 +551,18 @@ class Matcher:
     df = self._to_dataframe(cols, [pepidx_path])
     if is_indels:
       df = df.rename({'Mismatches': 'Indels', 'Mutated Positions': 'Indel Positions'})
+    # The query run each hit belongs to, numbered as _merge_short_targets numbers the forward
+    # rows: consecutive identical (ID, sequence) queries share one.
+    runs, run = [], -1
+    for i, query in enumerate(self.query):
+      run += i == 0 or query != self.query[i - 1]
+      runs.append(run)
     return df.with_columns(
       pl.Series('Query start', [h[2] for h in hits], dtype=pl.Int64),
       pl.Series('Query end', [h[3] for h in hits], dtype=pl.Int64),
-    ).select(self._span_columns(self._final_columns(is_indels)))
+    ).select(self._span_columns(self._final_columns(is_indels))).with_columns(
+      pl.Series('_run', [runs[h[0] - 1] for h in hits], dtype=pl.Int64),
+    )
 
   def _merge_short_targets(self, forward, short):
     """Add the short-target hits to the forward results without changing any forward row.
@@ -569,6 +579,13 @@ class Matcher:
     if short is None:
       return forward
 
+    # Each query's rows stay together, in query order. Forward rows come query by query, at
+    # least one each (a miss row if nothing hit), so a new (ID, sequence) pair starts the next
+    # query's run; the short-target rows carry the run of the query they were found in.
+    # Repeated identical queries share a run, and their rows are the same anyway.
+    same = pl.struct('Query ID', 'Query Sequence')
+    forward = forward.with_columns(_run=same.ne_missing(same.shift(1)).cum_sum() - 1)
+
     # The query span is part of the key: an entry can sit at several places in one query,
     # and only the placement covering the whole query is the forward row's alignment.
     key = ['Query ID', 'Query Sequence', 'Protein ID', 'Matched Sequence',
@@ -582,7 +599,9 @@ class Matcher:
     forward = forward.with_row_index('_row')
     resolved = forward.filter(~hit).join(gained, on=['Query ID', 'Query Sequence'], how='semi').get_column('_row')
     forward = forward.filter(~pl.col('_row').is_in(resolved.implode())).drop('_row')
-    return pl.concat([forward, short], how='vertical_relaxed')
+    # The stable sort puts each query's short-target rows right after its forward rows.
+    merged = pl.concat([forward, short], how='vertical_relaxed')
+    return merged.sort('_run', maintain_order=True).drop('_run')
 
   def _span_columns(self, columns):
     """`columns` with Query start / Query end placed after Index end."""
@@ -614,8 +633,12 @@ class Matcher:
     )
 
   def _index(self, k):
-    """Path of this proteome's k-mer index, ready to search (see ready_index)."""
-    return ready_index(self.proteome_file, self._pepidx_path(k), k)
+    """Path of this proteome's k-mer index, ready to search (see ready_index). Checked once per
+    Matcher: best match asks again every round, and an index in a read-only folder, which
+    cannot keep its source record, would have its FASTA checksummed each time."""
+    if k not in self._ready_indexes:
+      self._ready_indexes[k] = ready_index(self.proteome_file, self._pepidx_path(k), k)
+    return self._ready_indexes[k]
 
   def _positional_query(self):
     """The query with each peptide's position as its ID. Searches run on positions, since

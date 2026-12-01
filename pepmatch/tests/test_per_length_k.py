@@ -240,3 +240,53 @@ def test_a_mixed_batch_labels_each_row_from_the_index_that_found_it(tmp_path):
   hits = df.filter(pl.col('Mismatches') == 0)
   assert hits['Query Sequence'].to_list() == [alpha[:8], alpha[10:25]]
   assert set(hits['Protein ID']) == {'PA0001.1'} and set(hits['Gene']) == {'AAA'}
+
+
+@pytest.mark.parametrize('max_mismatches', [1, 2])
+def test_mismatch_rows_follow_the_full_seeding_not_the_seeds_looked_up(tmp_path, max_mismatches):
+  # Each peptide's rows are ordered by the first seed of the full seeding the hit holds
+  # exactly, then by position, so they do not depend on which (rarest) seeds were looked up.
+  proteins, queries = corpus(6)
+  # Copies with substitutions every few residues, so a query hits several proteins, each
+  # through a different seed.
+  rng = random.Random(6)
+  copies = []
+  for protein in proteins * 2:
+    residues = list(protein)
+    for i in range(rng.randrange(4), len(residues), 5):
+      residues[i] = rng.choice(AMINO_ACIDS)
+    copies.append(''.join(residues))
+  fasta = write_proteome(tmp_path, copies + proteins)
+  df = search(fasta, tmp_path, queries, max_mismatches=max_mismatches).filter(pl.col('Matched Sequence').is_not_null())
+  protein_number = {f'p{i + 1}': i + 1 for i in range(len(copies) + len(proteins))}
+  checked = 0
+  for (query,), rows in df.group_by('Query Sequence', maintain_order=True):
+    k = k_for(len(query), max_mismatches)
+    step = k if len(query) % k == 0 else 1
+    seeds = range(0, len(query) - k + 1, step)
+    def key(row):
+      matched = row['Matched Sequence']
+      first = 0 if matched == query else next(i for i in seeds if matched[i:i + k] == query[i:i + k])
+      return (first, protein_number[row['Protein ID'].split('.')[0]], row['Index start'])
+    listed = list(rows.iter_rows(named=True))
+    assert listed == sorted(listed, key=key)
+    checked += len(listed) > 1
+  assert checked > 3
+
+
+def test_best_match_checks_each_index_once(tmp_path, monkeypatch):
+  import pepmatch.matcher as matcher_module
+  proteins, queries = corpus(7)
+  fasta = write_proteome(tmp_path, proteins)
+  calls = []
+  real = matcher_module.ready_index
+  monkeypatch.setattr(matcher_module, 'ready_index', lambda fasta, path, k: calls.append(k) or real(fasta, path, k))
+  search(fasta, tmp_path, queries, best_match=True)
+  assert sorted(calls) == sorted(set(calls)) and len(calls) > 1
+
+
+def test_counts_say_where_an_unsearchable_query_went(tmp_path, capsys):
+  proteins, _ = corpus(8)
+  fasta = write_proteome(tmp_path, proteins)
+  search(fasta, tmp_path, [proteins[0][:9], 'AB CD'], counts_only=True)
+  assert 'cannot be searched and have no rows in the counts' in capsys.readouterr().out

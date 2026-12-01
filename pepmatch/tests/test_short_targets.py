@@ -312,14 +312,22 @@ def test_forward_rows_are_unchanged(tmp_path, kwargs):
   on = search(tmp_path, INVARIANT_ENTRIES, query=INVARIANT_QUERIES, **kwargs)
   hit = pl.col('Matched Sequence').is_not_null()
 
-  # Forward hits come first and untouched. Compared as sorted rows: forward exact search
-  # returns one query's several hits in no fixed order, so two runs can list them differently.
+  # Forward hits span the whole query and are untouched.
+  whole = (pl.col('Query start') == 1) & (pl.col('Query end') == pl.col('Query Sequence').str.len_chars())
   off_hits = off.filter(hit)
-  forward = on.filter(hit).head(off_hits.height).drop('Query start', 'Query end')
+  forward = on.filter(hit & whole).drop('Query start', 'Query end')
   plt.assert_frame_equal(forward.sort(forward.columns), off_hits.sort(off_hits.columns))
 
+  # Each query's rows sit together, in query order, short-target rows after its forward rows.
+  runs = on.select('Query Sequence', whole.alias('whole')).rows()
+  order = [q for i, (q, _) in enumerate(runs) if i == 0 or q != runs[i - 1][0]]
+  assert order == [q for q in INVARIANT_QUERIES if q in order]
+  for q in order:
+    spans = [w for qq, w in runs if qq == q]
+    assert spans == sorted(spans, reverse=True)   # whole-query (forward) rows first
+
   # Every added row is a whole entry, placed inside a longer query.
-  added = on.filter(hit).slice(off_hits.height)
+  added = on.filter(hit & ~whole)
   assert added.height > 0
   assert (added['Index start'] == 1).all()
   assert (added['Index end'] == added['Matched Sequence'].str.len_chars()).all()
@@ -330,9 +338,8 @@ def test_forward_rows_are_unchanged(tmp_path, kwargs):
     mine = on.filter((pl.col('Query ID') == qid) & (pl.col('Query Sequence') == qseq))
     assert mine.height == 1 or mine.filter(hit).height == mine.height
 
-  # The added rows are sorted, so they come out identically on every run.
-  again = search(tmp_path, INVARIANT_ENTRIES, query=INVARIANT_QUERIES, **kwargs).filter(hit)
-  plt.assert_frame_equal(again.slice(off_hits.height), added)
+  # The output is the same on every run, row for row.
+  plt.assert_frame_equal(search(tmp_path, INVARIANT_ENTRIES, query=INVARIANT_QUERIES, **kwargs), on)
 
 
 @pytest.mark.parametrize('flag, rows', [([], [(None, None)]), (['--short_targets'], [(3, 12)])])
