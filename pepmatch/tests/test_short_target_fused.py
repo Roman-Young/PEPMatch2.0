@@ -93,7 +93,7 @@ def test_fused_search_returns_the_composite_hits(tmp_path, mode, seed):
     queries_idx = str(tmp_path / f'queries_{k}mers.pepidx')
     rs_preprocess(str(queries_fa), k, queries_idx)
     for lo, hi in ranges:
-      fused = rs_short_target_match(proteome_idx, queries_idx, lo, hi, k, edits, indels)
+      fused = rs_short_target_match(proteome_idx, queries_idx, lo, hi, edits, indels)
       got = sorted(zip(*fused))
       assert got == _reference(proteome_idx, queries_idx, lo, hi, k, edits, indels), (k, lo, hi)
       total += len(got)
@@ -109,7 +109,7 @@ def test_fused_search_reports_rows_in_entry_order(tmp_path):
   rs_preprocess(str(tmp_path / 'p.fasta'), 2, str(tmp_path / 'p.pepidx'))
   rs_preprocess(str(tmp_path / 'q.fasta'), 2, str(tmp_path / 'q.pepidx'))
   nums, seqs, wins, qnums, n, qs, qe = rs_short_target_match(
-    str(tmp_path / 'p.pepidx'), str(tmp_path / 'q.pepidx'), 2, 12, 2, 0, False)
+    str(tmp_path / 'p.pepidx'), str(tmp_path / 'q.pepidx'), 2, 12, 0, False)
   assert nums == [1, 3, 4, 5]
   assert seqs == wins == ['WQMK', 'RRHF', 'LATG', 'PQRS']
   assert qnums == [1, 2, 1, 2]

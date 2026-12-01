@@ -62,9 +62,9 @@ fn rs_short_lengths(pepidx_path: &str, min_len: usize, max_len: usize) -> Vec<(u
 /// queries index and returns only the hits (see matching::run_short_target_match).
 #[pyfunction]
 fn rs_short_target_match(
-    proteome_path: &str, queries_path: &str, min_len: usize, max_len: usize, k: usize, edits: usize, indels: bool,
+    proteome_path: &str, queries_path: &str, min_len: usize, max_len: usize, edits: usize, indels: bool,
 ) -> matching::ShortHitColumns {
-    matching::run_short_target_match(proteome_path, queries_path, min_len, max_len, k, edits, indels)
+    matching::run_short_target_match(proteome_path, queries_path, min_len, max_len, edits, indels)
 }
 
 /// Hits per (peptide, mismatch level), rows in query order; indexes chosen as in rs_match.

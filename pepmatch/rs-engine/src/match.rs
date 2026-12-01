@@ -257,14 +257,30 @@ fn for_each_mismatch_hit<'a>(
     }
 }
 
-/// Exact or mismatch search -> (matched sequence, mismatch count, encoded start) per hit, seed
-/// by seed and in proteome order within a seed.
+/// Exact or mismatch search -> (matched sequence, mismatch count, encoded start) per hit.
+///
+/// Rows keep the order of the full seeding: by the first of its seeds a hit contains exactly,
+/// then by position. That order does not depend on which seeds were actually looked up (the
+/// rarest ones), so the rows, and best match's pick among full ties, are the same whatever
+/// the proteome's k-mer counts. An exact hit contains every seed, so exact rows are in
+/// position order, as one seed's positions already are.
 fn mismatch_match<'a>(peptide: &'a str, k: usize, max_mismatches: usize, index: &'a PepIndex) -> Vec<(&'a [u8], usize, u64)> {
-    let mut hits: Vec<(&[u8], usize, u64)> = Vec::new();
-    for_each_mismatch_hit(peptide.as_bytes(), k, max_mismatches, index, |start, mismatches, window| {
-        hits.push((window, mismatches, start));
+    let pep_bytes = peptide.as_bytes();
+    let mut hits: Vec<(usize, u64, usize, &[u8])> = Vec::new();
+    for_each_mismatch_hit(pep_bytes, k, max_mismatches, index, |start, mismatches, window| {
+        let first_seed = if mismatches == 0 {
+            0
+        } else {
+            full_seed_offsets(pep_bytes.len(), k)
+                .find(|&idx| window[idx..idx + k] == pep_bytes[idx..idx + k])
+                .expect("a hit contains at least one seed of the full seeding")
+        };
+        hits.push((first_seed, start, mismatches, window));
     });
-    hits
+    if max_mismatches > 0 {
+        hits.sort_unstable_by_key(|&(first_seed, start, _, _)| (first_seed, start));
+    }
+    hits.into_iter().map(|(_, start, mismatches, window)| (window, mismatches, start)).collect()
 }
 
 struct HitRecord {
@@ -749,6 +765,26 @@ fn check_slots(pepidx_paths: &[String], peptides: usize, slots: &Option<Vec<u8>>
     Ok(())
 }
 
+/// `search(i)` for every peptide i, returned in query order. The searches run grouped by slot,
+/// so the workers read one index at a time: interleaving four indexes cost about 6% on a
+/// mixed-length 2-mismatch search of human.
+fn in_query_order<T, F>(n: usize, slots: &Option<Vec<u8>>, search: F) -> Vec<Vec<T>>
+where
+    T: Send,
+    F: Fn(usize) -> Vec<T> + Sync,
+{
+    let mut order: Vec<usize> = (0..n).collect();
+    if slots.is_some() {
+        order.sort_by_key(|&i| slot_of(slots, i));   // stable: query order within a slot
+    }
+    let found: Vec<Vec<T>> = order.par_iter().map(|&i| search(i)).collect();
+    let mut by_position: Vec<Vec<T>> = (0..n).map(|_| Vec::new()).collect();
+    for (i, rows) in order.into_iter().zip(found) {
+        by_position[i] = rows;
+    }
+    by_position
+}
+
 fn search_all<F>(
     pepidx_paths: &[String],
     peptides: &[(String, String)],
@@ -760,15 +796,16 @@ where
 {
     check_slots(pepidx_paths, peptides.len(), slots)?;
     let indexes = open_all(pepidx_paths);
-    let rows: Vec<(u8, HitRecord)> = peptides
-        .par_iter()
-        .enumerate()
-        .flat_map_iter(|(i, (query_id, peptide))| {
-            let slot = slot_of(slots, i);
-            search(query_id, peptide, &indexes[slot as usize]).into_iter().map(move |r| (slot, r))
-        })
-        .collect();
-    let (row_slots, records): (Vec<u8>, Vec<HitRecord>) = rows.into_iter().unzip();
+    let per_peptide = in_query_order(peptides.len(), slots, |i| {
+        let (query_id, peptide) = &peptides[i];
+        search(query_id, peptide, &indexes[slot_of(slots, i) as usize])
+    });
+    let mut row_slots = Vec::new();
+    let mut records = Vec::new();
+    for (i, rows) in per_peptide.into_iter().enumerate() {
+        row_slots.extend(std::iter::repeat_n(slot_of(slots, i), rows.len()));
+        records.extend(rows);
+    }
     Ok((unzip_records(records), row_slots))
 }
 
@@ -840,8 +877,8 @@ pub(crate) type ShortHitColumns = (Vec<u32>, Vec<String>, Vec<String>, Vec<u32>,
 
 /// The reversed half of the short-target search: every protein of `proteome_path` with
 /// `min_len <= length < max_len` is searched, as a peptide, against `queries_path` (an index of
-/// the user's queries) by the same per-peptide search the forward pass runs -- search_peptide at
-/// `k`, or indel_search_peptide at the queries index's k. Only hits are returned: the entries
+/// the user's queries) by the same per-peptide search the forward pass runs -- search_peptide or
+/// indel_search_peptide, at the queries index's own k. Only hits are returned: the entries
 /// stay in the mmap and misses never leave Rust, so the cost follows the hits, not the
 /// (possibly million-entry) proteome. Rows come out in protein order.
 pub(crate) fn run_short_target_match(
@@ -849,7 +886,6 @@ pub(crate) fn run_short_target_match(
     queries_path: &str,
     min_len: usize,
     max_len: usize,
-    k: usize,
     edits: usize,
     indels: bool,
 ) -> ShortHitColumns {
@@ -864,7 +900,7 @@ pub(crate) fn run_short_target_match(
             let records = if indels {
                 indel_search_peptide("", &entry, edits, &queries)
             } else {
-                search_peptide("", &entry, k, edits, &queries)
+                search_peptide("", &entry, queries.k, edits, &queries)
             };
             records.into_iter().filter(|r| r.matched.is_some()).map(move |r| (num, r))
         })
@@ -931,14 +967,14 @@ pub(crate) fn run_counts(
 ) -> Result<CountColumns, String> {
     check_slots(&pepidx_paths, peptides.len(), &slots)?;
     let indexes = open_all(&pepidx_paths);
-    let rows: Vec<(String, String, i64, u64)> = peptides
-        .par_iter()
-        .enumerate()
-        .flat_map_iter(|(i, (query_id, peptide))| {
-            let index = &indexes[slot_of(&slots, i) as usize];
-            count_peptide(query_id, peptide, index.k, max_mismatches, index).into_iter()
-        })
-        .collect();
+    let rows: Vec<(String, String, i64, u64)> = in_query_order(peptides.len(), &slots, |i| {
+        let (query_id, peptide) = &peptides[i];
+        let index = &indexes[slot_of(&slots, i) as usize];
+        count_peptide(query_id, peptide, index.k, max_mismatches, index)
+    })
+    .into_iter()
+    .flatten()
+    .collect();
     let n = rows.len();
     let mut qid = Vec::with_capacity(n);
     let mut qseq = Vec::with_capacity(n);
