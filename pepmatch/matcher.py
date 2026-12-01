@@ -1,17 +1,27 @@
 import os
 import re
+import tempfile
 from collections import Counter
 import polars as pl
 from pathlib import Path
 from Bio import SeqIO
 from .preprocessor import SEARCH_KS, ready_index
-from ._rs import rs_match, rs_discontinuous, rs_metadata, rs_match_counts, rs_indel_match
+from ._rs import (rs_preprocess, rs_match, rs_discontinuous, rs_metadata, rs_match_counts, rs_indel_match,
+                  rs_short_lengths, rs_short_target_match)
 
 VALID_OUTPUT_FORMATS = ['dataframe', 'polars', 'pandas', 'csv', 'tsv', 'xlsx', 'json']
 DATAFRAME_OUTPUT_FORMATS = frozenset({'dataframe', 'polars', 'pandas'})
 FASTA_EXTENSIONS = {
   '.fasta', '.fas', '.fa', '.fna', '.ffn', '.faa', '.mpfa', '.frn'
 }
+
+# Shortest proteome entry the short-target search looks for inside the queries: a 1-residue
+# entry cannot hold even one 2-mer seed. Shorter entries than 2 * (edits + 1) are searched with
+# a recall warning (the PI's call: a warning, no floor).
+MIN_TARGET_LEN = 2
+# A short-target hit sharing fewer residues than this with the query is flagged as a likely
+# chance match: on the human proteome every such hit came from a 2-7 residue entry.
+SHORT_TARGET_CHANCE_RESIDUES = 5
 
 def output_matches(df: pl.DataFrame, output_format: str, output_name: str) -> None:
   """Write the results to disk in `output_format`, appending the extension if absent."""
@@ -140,14 +150,17 @@ def _indel_edits(query, matched):
   return entries
 
 
-def format_indel_positions(query, matched):
+def format_indel_positions(query, matched, offset=0):
   """Render the Indel Positions column, e.g. 'd: A[6]', 'd: AA[2,4]', 'd: C[3], d: E[5]',
-  or '[]' for an exact match. A 1-based range collapses when the placement is unambiguous."""
+  or '[]' for an exact match. A 1-based range collapses when the placement is unambiguous.
+  `offset` shifts every position, for when `query` is a window starting `offset` residues
+  into the full query."""
   edits = _indel_edits(query, matched)
   if not edits:
     return '[]'
   return ', '.join(
-    f'{kind}: {residues}[{low}]' if low == high else f'{kind}: {residues}[{low},{high}]'
+    f'{kind}: {residues}[{low + offset}]' if low == high
+    else f'{kind}: {residues}[{low + offset},{high + offset}]'
     for kind, residues, low, high in edits
   )
 
@@ -224,9 +237,14 @@ class Matcher:
     sequence_version=True,
     counts_only=False,
     proteome_name='',
+    short_targets=False,
   ):
 
     check_search_options(max_mismatches, max_indels, best_match, counts_only)
+    if short_targets and best_match:
+      raise ValueError('short_targets and best_match are not yet supported together.')
+    if short_targets and counts_only:
+      raise ValueError('short_targets and counts_only are not yet supported together.')
     self.max_indels = max_indels
 
     if output_format not in VALID_OUTPUT_FORMATS:
@@ -243,6 +261,7 @@ class Matcher:
     self.output_format = output_format
     self.sequence_version = sequence_version
     self.counts_only = counts_only
+    self.short_targets = short_targets
     self.output_name = output_name or 'PEPMatch_results'
 
     self.query = self._parse_query(query)
@@ -342,6 +361,8 @@ class Matcher:
     if not self.unsearchable:
       return df
     misses = self._miss_rows([(q, s) for q, s, _ in self.unsearchable], self.max_indels > 0)
+    if self.short_targets:
+      misses = self._with_null_span(misses, self.max_indels > 0)
     return pl.concat([df, misses], how='vertical_relaxed') if df.width else misses
 
   def index_ks(self):
@@ -360,6 +381,8 @@ class Matcher:
 
     if self.query:
       linear_df = self.best_match_search() if self.best_match else self._search()
+      if self.short_targets:   # best_match is rejected in __init__
+        linear_df = self._merge_short_targets(linear_df, self._short_target_search())
     linear_df = self._add_unsearchable_misses(linear_df)
 
     if self.discontinuous_epitopes:
@@ -369,6 +392,8 @@ class Matcher:
       ]
       results = rs_discontinuous(pepidx_path, epitopes, self.max_mismatches)
       discontinuous_df = self._to_dataframe(results, [pepidx_path])
+      if self.short_targets:   # a position list has no query span; null keeps the concat aligned
+        discontinuous_df = self._with_null_span(discontinuous_df, False)
 
     dfs = [d for d in [linear_df, discontinuous_df] if d.height > 0]
     df = pl.concat(dfs, how="vertical_relaxed") if dfs else linear_df
@@ -436,12 +461,150 @@ class Matcher:
     qid, qseq, mm, count = rs_match_counts(paths, self.query, edits, slots)
     return pl.DataFrame({'Query ID': qid, 'Query Sequence': qseq, 'Mismatches': mm, 'Count': count}, schema=schema)
 
-  def _recall_warning(self, edits):
+  def _short_target_search(self):
+    """Hits where a proteome entry shorter than the query lies inside it, within the same
+    edit budget. The forward search lays the whole query on a protein, so an entry shorter
+    than the query never fits and is missed. Here the roles swap: the queries become a small
+    index and each short entry is searched against it with the same engine, at the k its own
+    length gets (k_for, as in the forward search). The hits are then reported from the
+    query's side: Matched Sequence is the whole entry, Index start/end span all of it, Query
+    start/end say where it landed in the query, and edit positions are numbered along the
+    query. Returns None when nothing was found."""
+    is_indels = self.max_indels > 0
+    edits = self.max_indels if is_indels else self.max_mismatches
+    longest = max(len(seq) for _, seq in self.query)
+    # Any of this proteome's indexes holds every entry's sequence, and they all number the
+    # proteins the same way; the forward search has just made its smallest-k one ready.
+    pepidx_path = self._index(min(self.index_ks()))
+    # (length, count) of the entries to search. The entries themselves stay in the index:
+    # rs_short_target_match reads them there and hands back only hits, so nothing that scales
+    # with the number of entries crosses into Python.
+    lengths = rs_short_lengths(pepidx_path, MIN_TARGET_LEN, longest)
+    if not lengths:
+      return None
+
+    # One group per k: k_for never falls as length grows, so each k covers one length range
+    # [lo, hi), at most len(SEARCH_KS) of them.
+    groups = []
+    for length, _ in lengths:
+      k = k_for(length, edits)
+      if groups and groups[-1][0] == k:
+        groups[-1][2] = length + 1
+      else:
+        groups.append([k, length, length + 1])
+
+    self._recall_warning(edits, what='proteome entries', lengths=[length for length, _ in lengths])
+    hits = []
+    with tempfile.TemporaryDirectory() as tmp:
+      queries_fasta = os.path.join(tmp, 'queries.fasta')
+      with open(queries_fasta, 'w') as f:
+        for i, (_, seq) in enumerate(self.query):   # protein number i + 1 is query i
+          f.write(f'>{i + 1}\n{seq}\n')
+
+      print(f"Searching {sum(count for _, count in lengths)} entries of {self.proteome_name} shorter than the "
+            f"longest query inside the queries ({'max_indels' if is_indels else 'max_mismatches'}={edits})...")
+      for k, lo, hi in groups:
+        queries_index = os.path.join(tmp, f'queries_{k}mers.pepidx')
+        rs_preprocess(queries_fasta, k, queries_index)
+        cols = rs_short_target_match(pepidx_path, queries_index, lo, hi, k, edits, is_indels)
+        for t_num, t_seq, win, q_num, n, qs, qe in zip(*cols):
+          query_id, query_seq = self.query[q_num - 1]
+          # An entry as long as the query is the forward search's to find.
+          if len(t_seq) < len(query_seq):
+            hits.append((q_num, t_num, qs, qe, query_id, query_seq, t_seq, win, n))
+
+    if not hits:
+      return None
+    hits.sort(key=lambda h: h[:4])   # query order, then protein, then where in the query
+
+    # An entry of a few residues occurs by chance in many queries, so its hits say little.
+    # Residues shared = entry length minus the edits used (a lower bound for deletions).
+    chance = [h for h in hits if len(h[6]) - h[8] < SHORT_TARGET_CHANCE_RESIDUES]
+    if chance:
+      chance_lengths = sorted({len(h[6]) for h in chance})
+      print(f"Warning: {len(chance)} short-target hit(s) share fewer than {SHORT_TARGET_CHANCE_RESIDUES} "
+            f"residues with their query (entry lengths: {chance_lengths}); sequences that short are likely "
+            f"to occur in a query by chance.")
+
+    labels = {}
+    positions = []
+    for _, _, qs, _, _, _, t_seq, win, _ in hits:
+      if is_indels:
+        # Labelled on the query window the entry aligned to, so an ambiguous repeat range
+        # stays inside that window, then shifted to count from the query's first residue.
+        key = (win, t_seq, qs)
+        if key not in labels:
+          labels[key] = format_indel_positions(win, t_seq, qs - 1)
+        positions.append(labels[key])
+      else:
+        positions.append('[' + ', '.join(str(qs + i) for i, (a, b) in enumerate(zip(win, t_seq)) if a != b) + ']')
+
+    # Through _to_dataframe for the metadata join and Protein ID versioning, with the
+    # positions already computed: is_indels=False takes them as given, and the two columns
+    # are renamed back for an indel search.
+    cols = (
+      [h[4] for h in hits], [h[5] for h in hits], [h[6] for h in hits], [h[1] for h in hits],
+      [h[8] for h in hits], positions, [1] * len(hits), [len(h[6]) for h in hits],
+    )
+    df = self._to_dataframe(cols, [pepidx_path])
+    if is_indels:
+      df = df.rename({'Mismatches': 'Indels', 'Mutated Positions': 'Indel Positions'})
+    return df.with_columns(
+      pl.Series('Query start', [h[2] for h in hits], dtype=pl.Int64),
+      pl.Series('Query end', [h[3] for h in hits], dtype=pl.Int64),
+    ).select(self._span_columns(self._final_columns(is_indels)))
+
+  def _merge_short_targets(self, forward, short):
+    """Add the short-target hits to the forward results without changing any forward row.
+    Forward hits span the whole query. A short-target hit the forward search already
+    reported -- an entry shorter than the query only by the indels it absorbs -- is kept
+    in its forward row. A query's miss row goes once it has a short-target hit."""
+    is_indels = self.max_indels > 0
+    columns = self._span_columns(self._final_columns(is_indels))
+    hit = pl.col('Matched Sequence').is_not_null()
+    forward = forward.with_columns(
+      pl.when(hit).then(pl.lit(1, dtype=pl.Int64)).alias('Query start'),
+      pl.when(hit).then(pl.col('Query Sequence').str.len_chars().cast(pl.Int64)).alias('Query end'),
+    ).select(columns)
+    if short is None:
+      return forward
+
+    # The query span is part of the key: an entry can sit at several places in one query,
+    # and only the placement covering the whole query is the forward row's alignment.
+    key = ['Query ID', 'Query Sequence', 'Protein ID', 'Matched Sequence',
+           'Index start', 'Index end', 'Query start', 'Query end']
+    # A forward search that hit nothing leaves its text columns typed Null, which cannot be
+    # joined against strings.
+    forward_keys = forward.filter(hit).select(key).cast(dict(short.select(key).schema))
+    short = short.join(forward_keys, on=key, how='anti', maintain_order='left')
+
+    gained = short.select('Query ID', 'Query Sequence').unique()
+    forward = forward.with_row_index('_row')
+    resolved = forward.filter(~hit).join(gained, on=['Query ID', 'Query Sequence'], how='semi').get_column('_row')
+    forward = forward.filter(~pl.col('_row').is_in(resolved.implode())).drop('_row')
+    return pl.concat([forward, short], how='vertical_relaxed')
+
+  def _span_columns(self, columns):
+    """`columns` with Query start / Query end placed after Index end."""
+    i = columns.index('Index end') + 1
+    return columns[:i] + ['Query start', 'Query end'] + columns[i:]
+
+  def _with_null_span(self, df, is_indels):
+    """`df` with empty Query start / Query end columns, for rows that have no query span."""
+    return df.with_columns(
+      pl.lit(None, dtype=pl.Int64).alias('Query start'),
+      pl.lit(None, dtype=pl.Int64).alias('Query end'),
+    ).select(self._span_columns(self._final_columns(is_indels)))
+
+  def _recall_warning(self, edits, what='query peptides', lengths=None):
     """Warn about peptides too short for the seed guarantee: below 2 * (edits + 1) residues
-    there are not edits + 1 disjoint 2-mers, so a real match may have an edit in every seed."""
-    unguaranteed = sorted({len(s) for _, s in self.query if len(s) < 2 * (edits + 1)})
+    there are not edits + 1 disjoint 2-mers, so a real match may have an edit in every seed.
+    The short-target search passes the lengths of the proteome entries it searches."""
+    if lengths is None:
+      lengths = [len(s) for _, s in self.query]
+    unguaranteed = sorted({length for length in lengths if length < 2 * (edits + 1)})
     if unguaranteed:
-      print(f"edits={edits}: complete recall is not guaranteed for query peptides shorter "
+      print(f"edits={edits}: complete recall is not guaranteed for {what} shorter "
             f"than {2 * (edits + 1)} residues (lengths: {unguaranteed}); a match may exist "
             f"but be missed.")
 

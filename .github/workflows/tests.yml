@@ -52,6 +52,12 @@ jobs:
             test-file: pepmatch/tests/test_auto_k_completeness.py
           - name: Mismatch Seed Reduction
             test-file: pepmatch/tests/test_mismatch_seed_reduction.py
+          - name: Short Targets
+            test-file: pepmatch/tests/test_short_targets.py
+          - name: Short Targets Property
+            test-file: pepmatch/tests/test_short_targets_property.py
+          - name: Short Target Fused Search
+            test-file: pepmatch/tests/test_short_target_fused.py
 
     steps:
     - name: Checkout Code

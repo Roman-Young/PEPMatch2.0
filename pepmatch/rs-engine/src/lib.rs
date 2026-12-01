@@ -46,6 +46,27 @@ fn rs_metadata(pepidx_path: &str, protein_nums: Option<Vec<u32>>) -> PyResult<ma
     matching::run_metadata(pepidx_path, protein_nums).map_err(value_error)
 }
 
+/// Proteins with `min_len <= length < max_len` in this index, as (protein numbers, sequences).
+#[pyfunction]
+fn rs_short_proteins(pepidx_path: &str, min_len: usize, max_len: usize) -> (Vec<u32>, Vec<String>) {
+    matching::run_short_proteins(pepidx_path, min_len, max_len)
+}
+
+/// (length, count) for proteins with `min_len <= length < max_len` in this index, ascending.
+#[pyfunction]
+fn rs_short_lengths(pepidx_path: &str, min_len: usize, max_len: usize) -> Vec<(usize, u64)> {
+    matching::run_short_lengths(pepidx_path, min_len, max_len)
+}
+
+/// Searches the proteins of `proteome_path` with `min_len <= length < max_len` against the
+/// queries index and returns only the hits (see matching::run_short_target_match).
+#[pyfunction]
+fn rs_short_target_match(
+    proteome_path: &str, queries_path: &str, min_len: usize, max_len: usize, k: usize, edits: usize, indels: bool,
+) -> matching::ShortHitColumns {
+    matching::run_short_target_match(proteome_path, queries_path, min_len, max_len, k, edits, indels)
+}
+
 /// Hits per (peptide, mismatch level), rows in query order; indexes chosen as in rs_match.
 #[pyfunction]
 #[pyo3(signature = (pepidx_paths, peptides, max_mismatches, slots=None))]
@@ -67,6 +88,9 @@ fn _rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(rs_match, m)?)?;
     m.add_function(wrap_pyfunction!(rs_discontinuous, m)?)?;
     m.add_function(wrap_pyfunction!(rs_metadata, m)?)?;
+    m.add_function(wrap_pyfunction!(rs_short_proteins, m)?)?;
+    m.add_function(wrap_pyfunction!(rs_short_lengths, m)?)?;
+    m.add_function(wrap_pyfunction!(rs_short_target_match, m)?)?;
     m.add_function(wrap_pyfunction!(rs_match_counts, m)?)?;
     m.add_function(wrap_pyfunction!(rs_indel_match, m)?)?;
     Ok(())
