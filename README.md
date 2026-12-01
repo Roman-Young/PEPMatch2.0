@@ -108,7 +108,7 @@ Supports `max_indels=1` and `max_indels=2`; mutually exclusive with `max_mismatc
 
 #### Best Match
 
-Automatically finds the optimal match for each peptide by trying different k-mer sizes and mismatch thresholds. No manual preprocessing required.
+Finds the closest match for each peptide: it searches with a growing mismatch budget and stops at the first budget with a hit, so every peptide gets a row, even one with no exact match. No manual preprocessing required.
 ```python
 df = Matcher(
   query='peptides.fasta',
@@ -159,6 +159,19 @@ df = Matcher(
 ```
 Returns columns `Query ID`, `Query Sequence`, `Mismatches`, and `Count` — one row per peptide per mismatch level that has at least one hit. Honors `output_format`; not supported with `best_match`.
 
+#### Short Targets
+
+A proteome entry shorter than the query, such as an epitope in an epitope database, can never contain the whole query, so a normal search never finds it. With `short_targets=True`, PEPMatch also reports every entry that lies inside a query within the same mismatch or indel budget.
+```python
+df = Matcher(
+  query='peptides.fasta',
+  proteome_file='epitopes.fasta',
+  max_mismatches=1,
+  short_targets=True
+).match()
+```
+The flag adds two columns, `Query start` and `Query end`: the 1-based span of the query each hit covers; a normal hit spans the whole query. The rows of the normal search are unchanged, and each query's short-target rows follow its own rows. A warning flags hits that share fewer than 5 residues with their query, since sequences that short often occur in a query by chance. Not yet supported with `best_match` or `counts_only`.
+
 #### Query Input Formats
 
 * **Python list**: `['YLLDLHSYL', 'GLCTLVAML']`
@@ -181,6 +194,7 @@ pepmatch-match -q peptides.fasta -p human.fasta -m 0
 * `-f`, `--output_format`: Output format — `csv`, `tsv`, `xlsx`, `json` (default: `csv`).
 * `-o`, `--output_name`: Output file name (without extension).
 * `-v`, `--sequence_version`: Disable sequence versioning on protein IDs.
+* `-s`, `--short_targets`: Also report proteome entries shorter than the query that lie inside it (see Short Targets).
 * `-n`, `--proteome_name`: Name of the preprocessed index, if it was built with a custom `--proteome_name` (default: the proteome file's name).
 
 ### Output Formats
