@@ -521,89 +521,80 @@ fn unzip_records(records: Vec<HitRecord>) -> Columns {
     (qid, qseq, matched, pnum, mm, mutated, s, e)
 }
 
+/// The mismatches of `residues` (1-based positions) in the protein at `base..base + len`, or
+/// None when a position lies outside it or the count passes `budget`.
+fn epitope_mismatches(seq: &[u8], base: usize, len: usize, residues: &[(char, usize)], budget: usize) -> Option<usize> {
+    let mut mismatches = 0;
+    for &(residue, position) in residues {
+        if position == 0 || position > len {
+            return None;
+        }
+        if seq[base + position - 1] as char != residue {
+            mismatches += 1;
+            if mismatches > budget {
+                return None;
+            }
+        }
+    }
+    Some(mismatches)
+}
+
+fn epitope_text(residues: &[(char, usize)]) -> String {
+    residues.iter().map(|(r, p)| format!("{}{}", r, p)).collect::<Vec<_>>().join(", ")
+}
+
+/// The row for an epitope matched in protein `pn` (at `base` in the sequence block).
+fn epitope_record(query_id: &str, query_str: &str, residues: &[(char, usize)], seq: &[u8], base: usize, pn: usize, mismatches: usize) -> HitRecord {
+    let matched_str: String = residues.iter()
+        .map(|&(_, p)| format!("{}{}", seq[base + p - 1] as char, p))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mutated: Vec<String> = residues.iter()
+        .filter(|&&(r, p)| seq[base + p - 1] as char != r)
+        .map(|&(_, p)| p.to_string())
+        .collect();
+    HitRecord {
+        query_id: query_id.to_string(),
+        query_seq: query_str.to_string(),
+        matched: Some(matched_str),
+        protein_num: Some(pn as u32),
+        mismatches: Some(mismatches as i64),
+        mutated: format!("[{}]", mutated.join(", ")),
+        idx_start: residues.first().map(|&(_, p)| p as i64),
+        idx_end: residues.last().map(|&(_, p)| p as i64),
+    }
+}
+
+fn protein_span(index: &PepIndex, pn: usize) -> (usize, usize) {
+    let base = index.protein_offset(pn) as usize;
+    let end = if pn < index.num_proteins { index.protein_offset(pn + 1) as usize } else { index.seq_len };
+    (base, end - base)
+}
+
 /// Discontinuous search: queries are (residue, 1-based position) constraints with no
 /// contiguous k-mer to look up, so this scans every protein, touching only the requested
-/// positions in each. With `fewest_only` (best match) an epitope keeps only its hits with the
-/// fewest mismatches found, at most `max_mismatches`: one scan finds them whatever the budget,
-/// so best match needs no ladder of searches for epitopes.
+/// positions in each.
 pub(crate) fn run_discontinuous(
     pepidx_path: &str,
     epitopes: Vec<(String, Vec<(char, usize)>)>,
     max_mismatches: usize,
-    fewest_only: bool,
 ) -> Columns {
     let index = PepIndex::open(pepidx_path);
     let seq = &index.mmap[index.seq_offset..index.seq_offset + index.seq_len];
-
     let mut records: Vec<HitRecord> = Vec::new();
-
     for (query_id, residues) in &epitopes {
-        let mut found = false;
-        let mut budget = max_mismatches;   // with fewest_only, the fewest found so far
-        let first_record = records.len();
-        let query_str: String = residues.iter()
-            .map(|(r, p)| format!("{}{}", r, p))
-            .collect::<Vec<_>>()
-            .join(", ");
-
+        let query_str = epitope_text(residues);
+        let before = records.len();
         for pn in 1..=index.num_proteins {
-            let base = index.protein_offset(pn) as usize;
-            let end = if pn < index.num_proteins {
-                index.protein_offset(pn + 1) as usize
-            } else {
-                index.seq_len
-            };
-            let protein_len = end - base;
-
-            let mut mismatches = 0;
-            let mut valid = true;
-
-            for &(residue, position) in residues {
-                if position == 0 || position > protein_len {
-                    valid = false;
-                    break;
-                }
-                if seq[base + position - 1] as char != residue {
-                    mismatches += 1;
-                    if mismatches > budget {
-                        valid = false;
-                        break;
-                    }
-                }
-            }
-
-            if valid {
-                found = true;
-                if fewest_only && mismatches < budget {
-                    budget = mismatches;
-                    records.truncate(first_record);   // every earlier hit had more
-                }
-                let matched_str: String = residues.iter()
-                    .map(|&(_, p)| format!("{}{}", seq[base + p - 1] as char, p))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let mutated: Vec<String> = residues.iter()
-                    .filter(|&&(r, p)| seq[base + p - 1] as char != r)
-                    .map(|&(_, p)| p.to_string())
-                    .collect();
-
-                records.push(HitRecord {
-                    query_id: query_id.clone(),
-                    query_seq: query_str.clone(),
-                    matched: Some(matched_str),
-                    protein_num: Some(pn as u32),
-                    mismatches: Some(mismatches as i64),
-                    mutated: format!("[{}]", mutated.join(", ")),
-                    idx_start: residues.first().map(|&(_, p)| p as i64),
-                    idx_end: residues.last().map(|&(_, p)| p as i64),
-                });
+            let (base, len) = protein_span(&index, pn);
+            if let Some(mismatches) = epitope_mismatches(seq, base, len, residues, max_mismatches) {
+                records.push(epitope_record(query_id, &query_str, residues, seq, base, pn, mismatches));
             }
         }
-
-        if !found {
+        if records.len() == before {
             records.push(HitRecord {
                 query_id: query_id.clone(),
-                query_seq: query_str.clone(),
+                query_seq: query_str,
                 matched: None,
                 protein_num: None,
                 mismatches: None,
@@ -613,7 +604,55 @@ pub(crate) fn run_discontinuous(
             });
         }
     }
+    unzip_records(records)
+}
 
+/// Best match's first step for epitopes: for each, the proteins holding it with the fewest
+/// mismatches, at most `max_mismatches`, as (epitope number, protein number, mismatches) in
+/// epitope then protein order. One scan finds them whatever the budget, so there is no
+/// ladder; and only these three numbers come back, because an epitope whose best is poor can
+/// tie in every protein long enough to hold it. An epitope with no hit has no row.
+pub(crate) fn run_discontinuous_fewest(
+    pepidx_path: &str,
+    epitopes: Vec<Vec<(char, usize)>>,
+    max_mismatches: usize,
+) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+    let index = PepIndex::open(pepidx_path);
+    let seq = &index.mmap[index.seq_offset..index.seq_offset + index.seq_len];
+    let (mut ep, mut prot, mut mm) = (Vec::new(), Vec::new(), Vec::new());
+    for (i, residues) in epitopes.iter().enumerate() {
+        let mut budget = max_mismatches;   // the fewest found so far
+        let first = prot.len();
+        for pn in 1..=index.num_proteins {
+            let (base, len) = protein_span(&index, pn);
+            if let Some(mismatches) = epitope_mismatches(seq, base, len, residues, budget) {
+                if mismatches < budget || prot.len() == first {
+                    budget = mismatches;
+                    ep.truncate(first);
+                    prot.truncate(first);
+                    mm.truncate(first);
+                }
+                ep.push(i as u32);
+                prot.push(pn as u32);
+                mm.push(mismatches as u32);
+            }
+        }
+    }
+    (ep, prot, mm)
+}
+
+/// Best match's second step: the row for each (Query ID, epitope, protein number) picked.
+pub(crate) fn run_discontinuous_rows(pepidx_path: &str, picks: Vec<(String, Vec<(char, usize)>, u32)>) -> Columns {
+    let index = PepIndex::open(pepidx_path);
+    let seq = &index.mmap[index.seq_offset..index.seq_offset + index.seq_len];
+    let records = picks
+        .iter()
+        .map(|(query_id, residues, pn)| {
+            let (base, len) = protein_span(&index, *pn as usize);
+            let mismatches = epitope_mismatches(seq, base, len, residues, usize::MAX).expect("a picked protein holds the epitope");
+            epitope_record(query_id, &epitope_text(residues), residues, seq, base, *pn as usize, mismatches)
+        })
+        .collect();
     unzip_records(records)
 }
 

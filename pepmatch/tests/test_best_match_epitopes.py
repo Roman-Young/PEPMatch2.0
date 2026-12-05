@@ -53,11 +53,32 @@ def test_uncapped_an_epitope_climbs_to_its_fewest_mismatches(fasta, tmp_path):
     ('P00003.1', 2, 'mismatch', '[5, 6]')
 
 
-def test_an_epitope_past_the_ceiling_is_a_no_match_row_named_with_the_linear_misses(fasta, tmp_path, capsys):
-  df = best(fasta, tmp_path, ['WWWWWWWW', 'W5, W6, T7', 'M5, K6, T7'], max_mismatches=1, max_indels=0)
+def test_an_epitope_past_the_ceiling_is_a_no_match_row_with_its_own_line(fasta, tmp_path, capsys):
+  # Epitopes take mismatches only, so their line never mentions indels.
+  df = best(fasta, tmp_path, ['WWWWWWWW', 'W5, W6, T7', 'M5, K6, T7'], max_mismatches=1)
   assert df['Query Sequence'].to_list() == ['WWWWWWWW', 'W5, W6, T7', 'M5, K6, T7']
   assert df['Mutation Type'].to_list() == ['no match', 'no match', 'exact']
-  assert '2 queries had no match within 1 mismatch: 1, 2' in capsys.readouterr().out
+  out = capsys.readouterr().out
+  assert '1 query had no match within 1 mismatch / 2 indels: 1\n' in out
+  assert '1 discontinuous epitope had no match within 1 mismatch: 2\n' in out
+
+
+@pytest.mark.parametrize('kwargs, text', [
+  ({}, 'no match (no protein reaches all its positions)'),
+  ({'max_mismatches': 0, 'max_indels': 1}, 'no exact match'),
+  ({'max_mismatches': 2}, 'no match within 2 mismatches'),
+])
+def test_the_epitope_no_match_line_follows_the_mismatch_ceiling_only(fasta, tmp_path, capsys, kwargs, text):
+  best(fasta, tmp_path, ['W5, W6, W7, C99'], **kwargs)
+  out = capsys.readouterr().out
+  assert f'1 discontinuous epitope had {text}: 1\n' in out
+  assert 'query had' not in out   # no linear line when no linear query missed
+
+
+def test_the_epitope_no_match_line_names_ten_and_counts_the_rest(fasta, tmp_path, capsys):
+  best(fasta, tmp_path, [f'W5, C{90 + i}' for i in range(12)])
+  assert ('12 discontinuous epitopes had no match (no protein reaches all its positions): '
+          '1, 2, 3, 4, 5, 6, 7, 8, 9, 10 ... and 2 more\n') in capsys.readouterr().out
 
 
 def test_a_position_past_every_protein_is_a_no_match_row(fasta, tmp_path, capsys):
@@ -124,3 +145,15 @@ def test_epitopes_against_an_oracle(tmp_path, mismatch_cap):
     want = min(candidates)
     assert (row['Mutations'], row['Protein ID']) == (want[0], proteins[want[-1]]['pid']), (epitope, row, want)
     assert row['Mutation Type'] == ('exact' if want[0] == 0 else 'mismatch')
+
+
+def test_the_engine_returns_only_each_epitopes_fewest_mismatch_proteins(fasta, tmp_path):
+  # The tie list is what bounds memory: one epitope matched with 0 mismatches in proteins 1
+  # and 3 (and 1 in protein 2) must come back as just those two; one that fits nowhere, not at all.
+  from pepmatch import Preprocessor
+  from pepmatch._rs import rs_discontinuous_fewest
+  pre = Preprocessor(str(fasta), preprocessed_files_path=str(tmp_path))
+  pre.preprocess(2)
+  ep, prot, mm = rs_discontinuous_fewest(pre.index_path(2), [[('M', 5), ('K', 6), ('T', 7)], [('W', 99)],
+                                                             [('W', 5), ('W', 6), ('A', 7)]], 3)
+  assert list(zip(ep, prot, mm)) == [(0, 1, 0), (0, 3, 0), (2, 2, 2)]

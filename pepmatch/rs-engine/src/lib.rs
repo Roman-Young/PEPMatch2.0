@@ -32,17 +32,22 @@ fn rs_match(pepidx_paths: Vec<String>, peptides: Vec<(String, String)>, max_mism
     matching::run(pepidx_paths, peptides, max_mismatches, slots).map_err(value_error)
 }
 
-/// Every protein each epitope matches within `max_mismatches`; with `fewest_only`, only those
-/// with the fewest mismatches (best match).
+/// Every protein each epitope matches within `max_mismatches`.
 #[pyfunction]
-#[pyo3(signature = (pepidx_path, epitopes, max_mismatches, fewest_only=false))]
-fn rs_discontinuous(
-    pepidx_path: &str,
-    epitopes: Vec<(String, Vec<(char, usize)>)>,
-    max_mismatches: usize,
-    fewest_only: bool,
-) -> matching::Columns {
-    matching::run_discontinuous(pepidx_path, epitopes, max_mismatches, fewest_only)
+fn rs_discontinuous(pepidx_path: &str, epitopes: Vec<(String, Vec<(char, usize)>)>, max_mismatches: usize) -> matching::Columns {
+    matching::run_discontinuous(pepidx_path, epitopes, max_mismatches)
+}
+
+/// Best match: each epitope's fewest-mismatch proteins, as (epitope number, protein number, mismatches).
+#[pyfunction]
+fn rs_discontinuous_fewest(pepidx_path: &str, epitopes: Vec<Vec<(char, usize)>>, max_mismatches: usize) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+    matching::run_discontinuous_fewest(pepidx_path, epitopes, max_mismatches)
+}
+
+/// Best match: the row for each picked (Query ID, epitope, protein number).
+#[pyfunction]
+fn rs_discontinuous_rows(pepidx_path: &str, picks: Vec<(String, Vec<(char, usize)>, u32)>) -> matching::Columns {
+    matching::run_discontinuous_rows(pepidx_path, picks)
 }
 
 /// Metadata for `protein_nums` (1-based FASTA ordinals in this index), or for every protein
@@ -107,6 +112,8 @@ fn _rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(rs_preprocess, m)?)?;
     m.add_function(wrap_pyfunction!(rs_match, m)?)?;
     m.add_function(wrap_pyfunction!(rs_discontinuous, m)?)?;
+    m.add_function(wrap_pyfunction!(rs_discontinuous_fewest, m)?)?;
+    m.add_function(wrap_pyfunction!(rs_discontinuous_rows, m)?)?;
     m.add_function(wrap_pyfunction!(rs_metadata, m)?)?;
     m.add_function(wrap_pyfunction!(rs_short_proteins, m)?)?;
     m.add_function(wrap_pyfunction!(rs_short_lengths, m)?)?;

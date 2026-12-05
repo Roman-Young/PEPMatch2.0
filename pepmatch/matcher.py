@@ -9,8 +9,8 @@ import polars as pl
 from pathlib import Path
 from Bio import SeqIO
 from .preprocessor import SEARCH_KS, elapsed, prepare_indexes, ready_index
-from ._rs import (rs_preprocess, rs_match, rs_discontinuous, rs_metadata, rs_match_counts, rs_indel_match,
-                  rs_short_lengths, rs_short_target_match)
+from ._rs import (rs_preprocess, rs_match, rs_discontinuous, rs_discontinuous_fewest, rs_discontinuous_rows,
+                  rs_metadata, rs_match_counts, rs_indel_match, rs_short_lengths, rs_short_target_match)
 
 VALID_OUTPUT_FORMATS = ['dataframe', 'polars', 'pandas', 'csv', 'tsv', 'xlsx', 'json']
 DATAFRAME_OUTPUT_FORMATS = frozenset({'dataframe', 'polars', 'pandas'})
@@ -252,27 +252,31 @@ def index_ks(lengths, edits=0, best_match=False, mismatch_cap=None, indel_cap=No
   return sorted({k_for(length, edits) for length in lengths})
 
 
-def pick_best_rows(df, edit_col):
-  """One row per Query ID, the best: fewest edits (`edit_col`), then gene priority, canonical
-  (unhyphenated) Protein ID, SwissProt reviewed, protein existence level and non-fragment,
-  then the first row in engine order (indel rows: by protein, then position; mismatch rows: by
-  the first full-seeding tile they hold, then position). One stable sort and a scan for each
-  Query ID's first row, in place of a
-  filter per criterion. Missing metadata sorts last, so it loses a tie but never drops a query;
-  a hit with no Protein Name ties with a Fragment, as in the old chain. Rows come out ordered by
-  Query ID."""
-  keys = [
-    pl.col('Query ID'),
-    pl.col(edit_col),
-    pl.col('Gene Priority'),
-    ~pl.col('Protein ID').str.contains('-', literal=True),
-    pl.col('SwissProt Reviewed'),
-    pl.col('Protein Existence Level'),
-    (~pl.col('Protein Name').str.contains('Fragment', literal=True)).fill_null(False),
-  ]
-  df = df.sort(keys, descending=[False, False, True, True, True, False, True],
-               nulls_last=True, maintain_order=True)
+# The tie-breakers after the edit count, in order, as (expression, descending): gene priority,
+# canonical (unhyphenated) Protein ID, SwissProt reviewed, protein existence level and
+# non-fragment. A hit with no Protein Name ties with a Fragment, as in the old chain.
+TIE_BREAKERS = [
+  (pl.col('Gene Priority'), True),
+  (~pl.col('Protein ID').str.contains('-', literal=True), True),
+  (pl.col('SwissProt Reviewed'), True),
+  (pl.col('Protein Existence Level'), False),
+  ((~pl.col('Protein Name').str.contains('Fragment', literal=True)).fill_null(False), True),
+]
+
+
+def first_per_query(df, keys, descending):
+  """Each Query ID's first row after one stable sort by Query ID then `keys`, missing values
+  last (so missing metadata loses a tie but never drops a query). Rows come out by Query ID."""
+  df = df.sort([pl.col('Query ID'), *keys], descending=[False, *descending], nulls_last=True, maintain_order=True)
   return df.filter(pl.col('Query ID').ne_missing(pl.col('Query ID').shift(1)))
+
+
+def pick_best_rows(df, edit_col):
+  """One row per Query ID, the best: fewest edits (`edit_col`), then TIE_BREAKERS, then the
+  first row in engine order (indel rows: by protein, then position; mismatch rows: by the
+  first full-seeding tile they hold, then position). One stable sort and a scan for each
+  Query ID's first row, in place of a filter per criterion. Rows come out ordered by Query ID."""
+  return first_per_query(df, [pl.col(edit_col), *(e for e, _ in TIE_BREAKERS)], [False, *(d for _, d in TIE_BREAKERS)])
 
 
 # Best match reports its edits as Mutations / Mutation Type / Mutated Positions: it is the one
@@ -419,7 +423,7 @@ class Matcher:
   def _find_discontinuous_epitopes(self):
     """Pick out the queries written as residue/position lists, e.g. 'N1, A3, L5' or
     'N1,A3,L5'. No peptide contains a comma, so either spacing is unambiguous. An epitope
-    with a negative position is noted for _set_aside_unsearchable."""
+    with a position below 1 is noted for _set_aside_unsearchable."""
     discontinuous_epitopes = {}
     self._negative_epitopes = set()
     for query_id, peptide in self.query:
@@ -429,7 +433,7 @@ class Matcher:
         epitope = [(x[0], int(x[1:])) for x in re.split(r'\s*,\s*', peptide.strip())]
       except (ValueError, IndexError):
         continue
-      if any(position < 0 for _, position in epitope):
+      if any(position < 1 for _, position in epitope):   # 0 too: no protein has a residue 0
         self._negative_epitopes.add((query_id, peptide))
         continue
       discontinuous_epitopes[query_id] = epitope
@@ -445,13 +449,13 @@ class Matcher:
 
   def _set_aside_unsearchable(self):
     """Remove the linear queries that cannot be searched -- empty, containing whitespace, '>'
-    or a non-ASCII character, or an epitope with a negative position -- and warn about them.
+    or a non-ASCII character, or an epitope with a position below 1 -- and warn about them.
     They are reported as misses instead of stopping the run. Each also records how many
     searchable queries came before it, so its miss row can go back in its place."""
     searchable, unsearchable = [], []
     for qid, seq in self.query:
       if (qid, seq) in self._negative_epitopes:
-        reason = 'lists a negative position (positions are 1-based)'
+        reason = 'lists a position below 1 (positions are 1-based)'
       elif seq.split() != [seq]:   # empty, or whitespace anywhere
         reason = 'is empty or contains whitespace'
       elif '>' in seq:   # a FASTA header in a .txt query file
@@ -541,7 +545,8 @@ class Matcher:
     linear_df = pl.DataFrame()
     discontinuous_df = pl.DataFrame()
     self._build_seconds = 0.0   # this run's builds only, if match() is called again
-    self._no_match = (0, [])    # best match: how many, and the first IDs (linear, then epitopes)
+    self._no_match = (0, [])    # best match: how many linear queries found nothing, the first IDs
+    self._epitope_no_match = (0, [])   # and how many epitopes
     self._announce()
     start = time.perf_counter()
 
@@ -568,6 +573,8 @@ class Matcher:
 
     if self.best_match and self._no_match[0]:
       self._say_no_match(*self._no_match)
+    if self.best_match and self._epitope_no_match[0]:
+      self._say_epitope_no_match(*self._epitope_no_match)
 
     dfs = [d for d in [linear_df, discontinuous_df] if d.height > 0]
     df = pl.concat(dfs, how="vertical_relaxed") if dfs else linear_df
@@ -958,28 +965,42 @@ class Matcher:
     real_ids = pl.Series([qid for qid, _ in self.query], dtype=pl.Utf8)
     return best.with_columns(real_ids.gather(best['Query ID']).alias('Query ID'))
 
-  def _best_match_epitopes(self, chunk=256):
+  def _best_match_epitopes(self, chunk=64):
     """Best match for the discontinuous epitopes: one row each, the fewest mismatches up to -m
     (uncapped: up to every residue) with the usual tie-breakers, in query order. Their positions
     are fixed, so indels never apply, and one scan of the proteome finds each epitope's fewest
-    mismatches whatever the budget, so there is no ladder. Searched in chunks, because an
-    epitope whose best is poor can tie in thousands of proteins before the pick."""
+    mismatches whatever the budget, so there is no ladder. The engine returns only (epitope,
+    protein, mismatches) for the ties, which can be every protein long enough for an epitope
+    whose best is poor; the pick runs on those and their metadata, and only the winners are
+    built as rows. Chunks bound the ties held at once: an epitope that fits every human
+    protein ties 82k times, and 64 of those take about 100 MB."""
     pepidx_path = self._index(2)
     epitopes = list(self.discontinuous_epitopes.items())
     budget = self.mismatch_cap if self.mismatch_cap is not None else max(len(r) for _, r in epitopes)
-    order = {qid: i for i, (qid, _) in enumerate(epitopes)}
-    picked = []
-    for i in range(0, len(epitopes), chunk):
-      df = self._to_dataframe(rs_discontinuous(pepidx_path, epitopes[i:i + chunk], budget, True), [pepidx_path])
-      df = df.with_columns(pl.col('Query ID').alias('real ID'),
-                           pl.col('Query ID').replace_strict(order, return_dtype=pl.Int64))
-      hits = df.filter(pl.col('Matched Sequence').is_not_null())
-      picked += [pick_best_rows(hits, 'Mismatches'), df.filter(pl.col('Matched Sequence').is_null())]
-    df = pl.concat(picked, how='vertical_relaxed').sort('Query ID')
-    missed = df.filter(pl.col('Matched Sequence').is_null())['real ID']
-    n, first = self._no_match
-    self._no_match = (n + missed.len(), (first + missed.head(10).to_list())[:10])
-    return best_match_layout(df.with_columns(pl.col('real ID').alias('Query ID')).drop('real ID'))
+    winners = []
+    for start in range(0, len(epitopes), chunk):
+      ep, prot, mm = rs_discontinuous_fewest(pepidx_path, [r for _, r in epitopes[start:start + chunk]], budget)
+      ties = pl.DataFrame({'Query ID': pl.Series(ep, dtype=pl.Int64) + start,
+                           'protein_num': pl.Series(prot, dtype=pl.UInt32), 'Mismatches': pl.Series(mm, dtype=pl.Int64)})
+      # The tie-breakers as small values, once per protein: joining the text metadata to every
+      # tie would cost far more than the ties themselves.
+      keys = self._metadata_table(pepidx_path, ties['protein_num'].unique().to_list()).select(
+        'protein_num', *(e.alias(f'_tie{i}') for i, (e, _) in enumerate(TIE_BREAKERS)))
+      ties = ties.join(keys, on='protein_num', how='left', maintain_order='left')
+      winners.append(first_per_query(ties, ['Mismatches', *(f'_tie{i}' for i in range(len(TIE_BREAKERS)))],
+                                     [False, *(d for _, d in TIE_BREAKERS)]).select('Query ID', 'protein_num'))
+    winners = pl.concat(winners)
+    found = dict(zip(winners['Query ID'].to_list(), winners['protein_num'].to_list()))
+    picks = [(qid, residues, found[i]) for i, (qid, residues) in enumerate(epitopes) if i in found]
+    missed = [(qid, ', '.join(f'{r}{p}' for r, p in residues))
+              for i, (qid, residues) in enumerate(epitopes) if i not in found]
+    rows = self._to_dataframe(rs_discontinuous_rows(pepidx_path, picks), [pepidx_path])
+    order = [i for i in range(len(epitopes)) if i in found] + [i for i in range(len(epitopes)) if i not in found]
+    df = pl.concat([rows, self._miss_rows(missed)], how='vertical_relaxed')
+    df = df.with_columns(pl.Series('_order', order, dtype=pl.Int64)).sort('_order').drop('_order')
+    if missed:
+      self._epitope_no_match = (len(missed), [qid for qid, _ in missed[:10]])
+    return best_match_layout(df)
 
   def _say_no_match(self, n, first_ids):
     """Say how many peptides best match found no match for within its ceilings, naming the
@@ -1001,6 +1022,18 @@ class Matcher:
       within = 'no exact match'
     more = f' ... and {n - len(first_ids):,} more' if n > len(first_ids) else ''
     print(f'{_count(n, "query", "queries")} had {within}: {", ".join(first_ids)}{more}')
+
+  def _say_epitope_no_match(self, n, first_ids):
+    """The no-match line for discontinuous epitopes, which take mismatches only. Uncapped, an
+    epitope misses only when no protein reaches all its positions."""
+    if self.mismatch_cap is None:
+      within = 'no match (no protein reaches all its positions)'
+    elif self.mismatch_cap:
+      within = f'no match within {_count(self.mismatch_cap, "mismatch", "mismatches")}'
+    else:
+      within = 'no exact match'
+    more = f' ... and {n - len(first_ids):,} more' if n > len(first_ids) else ''
+    print(f'{_count(n, "discontinuous epitope")} had {within}: {", ".join(first_ids)}{more}')
 
   def _metadata_table(self, pepidx_path: str, protein_nums=None) -> pl.DataFrame:
     """Metadata for `protein_nums` (every protein when None), read from `pepidx_path`, the

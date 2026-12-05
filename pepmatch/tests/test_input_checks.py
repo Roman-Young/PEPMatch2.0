@@ -224,12 +224,12 @@ def test_a_discontinuous_epitope_may_omit_the_spaces(tmp_path):
   assert hits(compact) == hits(spaced) == [('M1, T3, Y5', 'P11111.1', 1)]
 
 
-@pytest.mark.parametrize('bad', ['M-1, T3', 'M-1,T3'])
-def test_a_negative_discontinuous_position_is_a_miss_with_a_warning(tmp_path, capsys, bad):
+@pytest.mark.parametrize('bad', ['M-1, T3', 'M-1,T3', 'M0, T3'])
+def test_a_discontinuous_position_below_1_is_a_miss_with_a_warning(tmp_path, capsys, bad):
   df = search(proteome(tmp_path), tmp_path, ['M1, T3, Y5', bad])
   assert hits(df) == [('M1, T3, Y5', 'P11111.1', 1)]
   assert df.filter(pl.col('Query Sequence') == bad)['Matched Sequence'].to_list() == [None]
-  assert 'negative position' in capsys.readouterr().out
+  assert 'lists a position below 1 (positions are 1-based)' in capsys.readouterr().out
 
 
 # --- custom proteome names -----------------------------------------------------------------
