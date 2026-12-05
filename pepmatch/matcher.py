@@ -1,3 +1,4 @@
+import heapq
 import operator
 import os
 import re
@@ -222,8 +223,9 @@ def pick_best_rows(df, edit_col):
   """One row per Query ID, the best: fewest edits (`edit_col`), then gene priority, canonical
   (unhyphenated) Protein ID, SwissProt reviewed, protein existence level and non-fragment,
   then the first row. One stable sort and a scan for each Query ID's first row, in place of a
-  filter per criterion; missing metadata sorts last, so it loses a tie but never drops a
-  query. Rows come out ordered by Query ID."""
+  filter per criterion. Missing metadata sorts last, so it loses a tie but never drops a query;
+  a hit with no Protein Name ties with a Fragment, as in the old chain. Rows come out ordered by
+  Query ID."""
   keys = [
     pl.col('Query ID'),
     pl.col(edit_col),
@@ -231,7 +233,7 @@ def pick_best_rows(df, edit_col):
     ~pl.col('Protein ID').str.contains('-', literal=True),
     pl.col('SwissProt Reviewed'),
     pl.col('Protein Existence Level'),
-    ~pl.col('Protein Name').str.contains('Fragment', literal=True),
+    (~pl.col('Protein Name').str.contains('Fragment', literal=True)).fill_null(False),
   ]
   df = df.sort(keys, descending=[False, False, True, True, True, False, True],
                nulls_last=True, maintain_order=True)
@@ -258,12 +260,6 @@ def best_match_layout(df):
       .otherwise(pl.lit('mismatch')).alias('Mutation Type'),
     pl.when(~missed).then(pl.col('Mutated Positions')).alias('Mutated Positions'),
   ).select(BEST_MATCH_COLUMNS)
-
-
-def _some_ids(ids, limit=10):
-  """'a, b, c', or the first `limit` then '... and N more'."""
-  more = f' ... and {len(ids) - limit:,} more' if len(ids) > limit else ''
-  return ', '.join(ids[:limit]) + more
 
 
 def whole_budget(name, value):
@@ -829,11 +825,12 @@ class Matcher:
     work length by length, and a round searches every unmatched peptide with one engine call
     per budget. Returns one row per peptide, in query order, with the real Query IDs."""
     cap = self.mismatch_cap
+    position = pl.col('Query ID').cast(pl.Int64)
     by_length = {}
     for qid, seq in self._positional_query():
       by_length.setdefault(len(seq), []).append((qid, seq))
     budgets = {length: best_match_budgets(length, cap) for length in by_length}
-    hit_frames, exhausted = [], []
+    picked, exhausted = [], []
     past_guarantee, past_lengths = 0, set()
     round_number = 0
     while by_length:
@@ -845,10 +842,11 @@ class Matcher:
           past_lengths.add(length)
           past_guarantee += len(peptides)
       matched = set()
-      for max_mm, peptides in sorted(by_budget.items()):
+      for max_mm, peptides in sorted(by_budget.items()):   # a peptide's hits all come from one call
         hits = self._search_peptides(peptides, max_mm).filter(pl.col('Matched Sequence').is_not_null())
-        hit_frames.append(hits)
-        matched.update(hits['Query ID'].unique().to_list())
+        hits = pick_best_rows(hits.with_columns(position), 'Mismatches')
+        picked.append(hits)
+        matched.update(str(i) for i in hits['Query ID'].to_list())
       for length in list(by_length):
         left = [p for p in by_length[length] if p[0] not in matched]
         if left and round_number + 1 == len(budgets[length]):   # its last budget: no match
@@ -868,26 +866,26 @@ class Matcher:
             f"(L // 2 - 1 mismatches for a peptide of length L) and were searched past it; for "
             f"them a closer match than the one reported, or any match at all, may have been missed.")
 
-    position = pl.col('Query ID').cast(pl.Int64)
-    best = pick_best_rows(pl.concat(hit_frames, how='vertical_relaxed').with_columns(position), 'Mismatches')
     if exhausted:
-      exhausted.sort(key=lambda p: int(p[0]))
-      self._say_no_match([self.query[int(qid)][0] for qid, _ in exhausted])
-      misses = self._miss_rows(exhausted).with_columns(position)
-      best = pl.concat([best, misses], how='vertical_relaxed').sort('Query ID')
+      first = heapq.nsmallest(10, (int(qid) for qid, _ in exhausted))
+      self._say_no_match(len(exhausted), [self.query[i][0] for i in first])
+      picked.append(self._miss_rows(exhausted).with_columns(position))
+    best = pl.concat(picked, how='vertical_relaxed').sort('Query ID')
     real_ids = pl.Series([qid for qid, _ in self.query], dtype=pl.Utf8)
     return best.with_columns(real_ids.gather(best['Query ID']).alias('Query ID'))
 
-  def _say_no_match(self, ids):
-    """Name the peptides best match found no match for within its ceiling, by their IDs."""
+  def _say_no_match(self, n, first_ids):
+    """Say how many peptides best match found no match for within its ceiling, naming the
+    first by their IDs (`first_ids`, in query order)."""
     cap = self.mismatch_cap
-    if cap is None:
-      within = 'no match at any number of mismatches'
+    if cap is None:   # k=2 seeds still need one exact 2-mer, so "at any number" would overclaim
+      within = "no match found (searched up to the query's length in mismatches)"
     elif cap == 0:
       within = 'no exact match'
     else:
       within = f'no match within {_count(cap, "mismatch", "mismatches")}'
-    print(f'{_count(len(ids), "query", "queries")} had {within}: {_some_ids(ids)}')
+    more = f' ... and {n - len(first_ids):,} more' if n > len(first_ids) else ''
+    print(f'{_count(n, "query", "queries")} had {within}: {", ".join(first_ids)}{more}')
 
   def _metadata_table(self, pepidx_path: str, protein_nums=None) -> pl.DataFrame:
     """Metadata for `protein_nums` (every protein when None), read from `pepidx_path`, the

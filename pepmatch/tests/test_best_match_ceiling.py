@@ -73,7 +73,7 @@ def test_without_a_ceiling_only_unmatchable_queries_have_no_match(fasta, tmp_pat
   long = 'M' * 40
   df = best(fasta, tmp_path, ['MKTAYIAKQRQ', long])
   assert df['Mutation Type'].to_list() == ['exact', 'no match']
-  assert '1 query had no match at any number of mismatches: 2\n' in capsys.readouterr().out
+  assert "1 query had no match found (searched up to the query's length in mismatches): 2\n" in capsys.readouterr().out
 
 
 def test_a_long_no_match_list_is_cut_after_ten(fasta, tmp_path, capsys):
@@ -107,7 +107,7 @@ def test_a_written_best_match_file_has_the_best_match_columns(fasta, tmp_path):
 
 
 @pytest.mark.parametrize('length, cap, expected', [
-  (15, None, best_match_budgets(15)),
+  (15, None, [2, 4, 6, *range(7, 16)]),
   (15, 0, [0]),
   (15, 1, [1]),           # below the first budget (2): one round at the ceiling
   (15, 3, [2, 3]),
@@ -167,24 +167,36 @@ def reference_filter(df):
   return matched_df.unique(subset=['Query ID'], keep='first', maintain_order=True)
 
 
+NULLABLE = ['Gene Priority', 'SwissProt Reviewed', 'Protein Existence Level', 'Protein Name']
+
+
+@pytest.mark.parametrize('nulls', [[], *[[c] for c in NULLABLE], NULLABLE])
 @pytest.mark.parametrize('seed', range(5))
-def test_the_tie_breaker_picks_what_the_old_filter_picked(seed):
+def test_the_tie_breaker_picks_what_the_old_filter_picked(seed, nulls):
+  # Wherever the old chain kept a query, the same row; where it dropped one (every row of
+  # the query missing a metadata value it compared with ==), still one row.
   rng = random.Random(seed)
   n = 3000
+
+  def maybe_null(value, column):
+    return None if column in nulls and rng.random() < 0.3 else value
   df = pl.DataFrame({
     'Query ID': [str(rng.randrange(400)) for _ in range(n)],
     'Matched Sequence': ['X'] * n,
     'Mismatches': [rng.randrange(3) for _ in range(n)],
-    'Gene Priority': [rng.randrange(2) for _ in range(n)],
+    'Gene Priority': [maybe_null(rng.randrange(2), 'Gene Priority') for _ in range(n)],
     'Protein ID': [f'P{rng.randrange(50)}' + rng.choice(['', '-2']) for _ in range(n)],
-    'SwissProt Reviewed': [rng.random() < 0.5 for _ in range(n)],
-    'Protein Existence Level': [rng.randrange(6) for _ in range(n)],
-    'Protein Name': [rng.choice(['Kinase', 'Kinase (Fragment)']) for _ in range(n)],
+    'SwissProt Reviewed': [maybe_null(rng.random() < 0.5, 'SwissProt Reviewed') for _ in range(n)],
+    'Protein Existence Level': [maybe_null(rng.randrange(6), 'Protein Existence Level') for _ in range(n)],
+    'Protein Name': [maybe_null(rng.choice(['Kinase', 'Kinase (Fragment)']), 'Protein Name') for _ in range(n)],
     'row': list(range(n)),
-  })
-  old = reference_filter(df).sort('Query ID')
-  new = pick_best_rows(df, 'Mismatches').sort('Query ID')
-  assert old['row'].to_list() == new['row'].to_list()
+  }, schema_overrides={'Gene Priority': pl.Int64, 'SwissProt Reviewed': pl.Boolean,
+                       'Protein Existence Level': pl.Int64, 'Protein Name': pl.Utf8})
+  old = reference_filter(df)
+  new = pick_best_rows(df, 'Mismatches')
+  assert new['Query ID'].n_unique() == new.height == df['Query ID'].n_unique()
+  kept = new.filter(pl.col('Query ID').is_in(old['Query ID'].implode()))
+  assert old.sort('Query ID')['row'].to_list() == kept.sort('Query ID')['row'].to_list()
 
 
 def test_the_tie_breaker_never_drops_a_query_with_missing_metadata():
@@ -227,3 +239,20 @@ def test_mismatches_and_indels_off_is_exact_only(fasta, tmp_path):
   df = best(fasta, tmp_path, queries, max_mismatches=0, max_indels=0)
   assert df['Mutation Type'].to_list() == ['exact', 'no match', 'no match']
   assert df.equals(best(fasta, tmp_path, queries, max_mismatches=0))
+
+
+def test_a_protein_with_no_name_ties_with_a_fragment_as_before(tmp_path):
+  # A custom FASTA header has no description. The old chain let such a hit tie with a
+  # Fragment (then the first row won); sorting a missing name last would hand the win to
+  # the Fragment instead.
+  path = tmp_path / 'custom.fasta'
+  path.write_text('>seq1\nMKTAYIAKQRQISFVKSHF\n>seq2 something (Fragment)\nMKTAYIAKQRQAAAAA\n')
+  row = best(path, tmp_path, ['MKTAYIAKQRQ']).row(0, named=True)
+  assert (row['Protein ID'], row['Protein Name']) == ('seq1.1', None)
+
+
+def test_an_epitope_with_no_match_is_a_no_match_row(fasta, tmp_path):
+  df = best(fasta, tmp_path, ['MKTAYIAKQRQ', 'C5, C6, C7'], max_mismatches=1)
+  row = df.filter(pl.col('Query Sequence') == 'C5, C6, C7').row(0, named=True)
+  assert (row['Matched Sequence'], row['Mutations'], row['Mutation Type'], row['Mutated Positions']) == \
+    (None, None, 'no match', None)

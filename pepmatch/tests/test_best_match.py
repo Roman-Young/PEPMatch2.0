@@ -181,7 +181,7 @@ def test_best_match_with_counts_only_raises():
 
 
 # ---------------------------------------------------------------------------
-# B. the tie-break chain (_best_match_filter)
+# B. the tie-break chain (pick_best_rows)
 #
 # Each proteome below plants the SAME peptide in several proteins and varies one
 # metadata dimension. Where an earlier rung of the chain would otherwise decide,
