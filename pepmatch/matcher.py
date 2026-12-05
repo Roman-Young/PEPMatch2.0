@@ -937,9 +937,8 @@ class Matcher:
     found it, `pepidx_paths[row_slots[i]]` (the first when row_slots is None): protein numbers
     are that index's own FASTA ordinals. Only the proteins the search hit are read, and the
     join keeps the hits' row order. rs_indel_match reuses the mismatch slot for its edit
-    count, so only the column name differs by mode; indel positions are derived here from
-    (query, matched) rather than in Rust, once per distinct pair since a matched peptide
-    often recurs across proteins, and miss rows stay null."""
+    count and its `mutated` slot for the Indel Positions text, so only the column names differ by
+    mode; an indel miss row's positions stay null."""
     qid, qseq, matched, pnum, mm, mutated, istart, iend = cols
 
     edit_col = 'Indels' if is_indels else 'Mismatches'
@@ -953,26 +952,18 @@ class Matcher:
       schema['SwissProt Reviewed'] = pl.Boolean
       return pl.DataFrame(schema=schema)
 
-    if is_indels:
-      annotations = {}
-      positions = []
-      for q, m in zip(qseq, matched):
-        if m is not None and (q, m) not in annotations:
-          annotations[(q, m)] = format_indel_positions(q, m)
-        positions.append(annotations[(q, m)] if m is not None else None)
-    else:
-      positions = mutated
-
     base = pl.DataFrame({
       'Query ID': qid,
       'Query Sequence': qseq,
       'Matched Sequence': matched,
       'protein_num': pl.Series(pnum, dtype=pl.UInt32),
       edit_col: pl.Series(mm, dtype=pl.Int64),
-      pos_col: positions,
+      pos_col: pl.Series(mutated, dtype=pl.Utf8),
       'Index start': pl.Series(istart, dtype=pl.Int64),
       'Index end': pl.Series(iend, dtype=pl.Int64),
     })
+    if is_indels:   # an indel miss has no positions (a mismatch miss reports '[]', as before)
+      base = base.with_columns(pl.when(pl.col('Matched Sequence').is_not_null()).then(pl.col(pos_col)).alias(pos_col))
 
     if len(pepidx_paths) > 1:
       base = base.with_columns(slot=pl.Series(row_slots, dtype=pl.UInt8))

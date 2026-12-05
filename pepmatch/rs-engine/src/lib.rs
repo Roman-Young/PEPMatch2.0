@@ -80,6 +80,12 @@ fn rs_indel_match(pepidx_paths: Vec<String>, peptides: Vec<(String, String)>, in
     matching::run_indel(pepidx_paths, peptides, indels_allowed, slots).map_err(value_error)
 }
 
+/// The Indel Positions text for each (query, matched) pair, as the indel search reports it.
+#[pyfunction]
+fn rs_indel_positions(pairs: Vec<(String, String)>) -> Vec<String> {
+    pairs.iter().map(|(q, m)| matching::indel_positions(q.as_bytes(), m.as_bytes())).collect()
+}
+
 #[pymodule]
 fn _rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(rs_version, m)?)?;
@@ -92,5 +98,6 @@ fn _rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(rs_short_target_match, m)?)?;
     m.add_function(wrap_pyfunction!(rs_match_counts, m)?)?;
     m.add_function(wrap_pyfunction!(rs_indel_match, m)?)?;
+    m.add_function(wrap_pyfunction!(rs_indel_positions, m)?)?;
     Ok(())
 }

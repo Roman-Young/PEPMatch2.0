@@ -131,3 +131,65 @@ def test_annotation_follows_the_query_not_just_the_matched_peptide(tmp_path):
     ('AAAGGHTWCDEFPQ', 'P2.1'): 'd: G[4,5]',
     ('WWWWWWWWWWWW', None): None,
   }
+
+
+# The indel search now writes Indel Positions itself (rs_indel_positions is the same Rust
+# function it calls per hit). format_indel_positions stays as the reference it must equal.
+from pepmatch._rs import rs_indel_positions  # noqa: E402
+
+
+def _assert_engine_agrees(pairs):
+  pairs = sorted(pairs)
+  engine = rs_indel_positions(pairs)
+  wrong = [(q, m, e, format_indel_positions(q, m)) for (q, m), e in zip(pairs, engine)
+           if e != format_indel_positions(q, m)]
+  assert not wrong, wrong[:5]
+
+
+@pytest.mark.parametrize('alphabet,max_len', [('AB', 9), ('ABC', 7)])
+def test_engine_positions_exhaustive_small_alphabet(alphabet, max_len):
+  pairs = set()
+  for L in range(1, max_len + 1):
+    for query in map(''.join, itertools.product(alphabet, repeat=L)):
+      pairs.update(_edited_pairs(query, alphabet))
+  _assert_engine_agrees(pairs)
+
+
+@pytest.mark.parametrize('seed', range(5))
+def test_engine_positions_random_peptides(seed):
+  rng = random.Random(seed)
+  pairs = set()
+  for _ in range(3000):
+    L = rng.randint(6, 30)
+    pool = rng.choice(['AAKKL', 'AK', 'GGGGS', AMINO_ACIDS, AMINO_ACIDS])
+    query = ''.join(rng.choice(pool) for _ in range(L))
+    n = rng.choice((1, 2))
+    if rng.random() < 0.5:
+      pos = rng.sample(range(L), n)
+      matched = ''.join(c for i, c in enumerate(query) if i not in pos)
+    else:
+      chars = list(query)
+      for _ in range(n):
+        chars.insert(rng.randint(0, len(chars)), rng.choice(pool))
+      matched = ''.join(chars)
+    pairs.add((query, matched))
+  _assert_engine_agrees(pairs)
+
+
+def test_engine_positions_unrelated_short_and_exact_pairs():
+  pairs = set()
+  for q_len in range(0, 8):
+    for m_len in {q_len - 2, q_len - 1, q_len, q_len + 1, q_len + 2} - {-2, -1}:
+      for query in map(''.join, itertools.product('AB', repeat=q_len)):
+        for matched in map(''.join, itertools.product('AB', repeat=m_len)):
+          pairs.add((query, matched))
+  _assert_engine_agrees(pairs)
+
+
+@pytest.mark.parametrize('query,matched,expected', [
+  ('ABCDEF', 'ABCDEF', '[]'),
+  ('CAAAD', 'CAAD', 'd: A[2,4]'),
+  ('ABABAB', 'ABAB', 'd: BA[2], d: AB[3], d: BA[4]'),
+])
+def test_engine_documented_examples(query, matched, expected):
+  assert rs_indel_positions([(query, matched)]) == [expected]

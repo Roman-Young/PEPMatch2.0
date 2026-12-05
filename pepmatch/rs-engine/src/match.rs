@@ -304,6 +304,146 @@ fn mutated_positions(peptide: &str, matched: &str) -> String {
     format!("[{}]", v.join(", "))
 }
 
+/// Every valid placement of the edits that turn `query` into `matched` (deletions when
+/// `matched` is shorter, insertions when it is longer), each a list of (1-based query
+/// position, residue) per edit, in lexicographic order. A port of matcher._indel_placements,
+/// which stays in Python as the reference the tests hold this to: query-terminal deletions
+/// and boundary insertions are barred, and an inserted residue's position counts the query
+/// residues before it. See there for how the agreement runs replace trying every combination.
+fn indel_placements(query: &[u8], matched: &[u8]) -> Vec<Vec<(usize, u8)>> {
+    let n = query.len().abs_diff(matched.len());
+    if n == 0 {
+        return Vec::new();
+    }
+    let (longer, shorter) = if matched.len() < query.len() { (query, matched) } else { (matched, query) };
+    let mut combos: Vec<Vec<usize>> = Vec::new();
+    if n == 1 {
+        // Signed: a 1-residue `longer` makes the upper end -1, an empty range, as in Python.
+        let big = longer.len() as isize;
+        let mut prefix: isize = 0;
+        while prefix < big - 1 && longer[prefix as usize] == shorter[prefix as usize] {
+            prefix += 1;
+        }
+        let mut suffix: isize = 0;
+        while suffix < big - 1 && longer[(big - 1 - suffix) as usize] == shorter[(big - 2 - suffix) as usize] {
+            suffix += 1;
+        }
+        for c in (big - 1 - suffix).max(1)..=prefix.min(big - 2) {
+            combos.push(vec![c as usize]);
+        }
+    } else {
+        // runs[s][x]: consecutive positions from x where longer[y + s] == shorter[y].
+        let big = longer.len();
+        let runs: Vec<Vec<usize>> = (0..=n)
+            .map(|s| {
+                let mut run = vec![0usize; big + 1];
+                for x in (0..shorter.len()).rev() {
+                    if x + s < big && longer[x + s] == shorter[x] {
+                        run[x] = run[x + 1] + 1;
+                    }
+                }
+                run
+            })
+            .collect();
+        place_edits(0, 0, n, big, &runs, &mut Vec::with_capacity(n), &mut combos);
+    }
+    if matched.len() < query.len() {
+        combos.into_iter().map(|combo| combo.into_iter().map(|i| (i + 1, query[i])).collect()).collect()
+    } else {
+        combos
+            .into_iter()
+            .map(|combo| combo.into_iter().enumerate().map(|(u, k)| (k - u + 1, matched[k])).collect())
+            .collect()
+    }
+}
+
+/// The recursion of matcher._indel_placements: edit `t` goes at some c from `start`, never an
+/// end residue (the terminal rule), while stretch t still agrees; the last stretch must reach
+/// the end. Each edit lands at least one past the last, so `start - t` never underflows.
+fn place_edits(
+    t: usize, start: usize, n: usize, big: usize, runs: &[Vec<usize>],
+    combo: &mut Vec<usize>, combos: &mut Vec<Vec<usize>>,
+) {
+    if t == n {
+        if runs[n][start - n] >= big - start {
+            combos.push(combo.clone());
+        }
+        return;
+    }
+    for c in start.max(1)..big.saturating_sub(1) {
+        if c - start > runs[t][start - t] {
+            break;
+        }
+        combo.push(c);
+        place_edits(t + 1, c + 1, n, big, runs, combo, combos);
+        combo.pop();
+    }
+}
+
+/// Entries of the Indel Positions column as (kind, residues, low, high), a port of
+/// matcher._indel_edits: one edit is one position range; two edits at one site are one chunk,
+/// ranged across the starts that remove the same residues; two apart each get their own range.
+/// The search allows at most two indels.
+fn indel_edits(query: &[u8], matched: &[u8]) -> Vec<(u8, Vec<u8>, usize, usize)> {
+    let placements = indel_placements(query, matched);
+    if placements.is_empty() {
+        return Vec::new();
+    }
+    let kind = if matched.len() < query.len() { b'd' } else { b'i' };
+    let range = |slot: usize| {
+        let positions = placements.iter().map(|p| p[slot].0);
+        (positions.clone().min().unwrap(), positions.max().unwrap())
+    };
+    if placements[0].len() == 1 {
+        let (low, high) = range(0);
+        return vec![(kind, vec![placements[0][0].1], low, high)];
+    }
+    let mut chunks: Vec<(usize, Vec<u8>)> = placements
+        .iter()
+        .filter(|p| if kind == b'd' { p[1].0 == p[0].0 + 1 } else { p[1].0 == p[0].0 })
+        .map(|p| (p[0].0, vec![p[0].1, p[1].1]))
+        .collect();
+    chunks.sort();
+    chunks.dedup();
+    if !chunks.is_empty() {
+        let mut entries: Vec<(u8, Vec<u8>, usize, usize)> = Vec::new();
+        for (start, residues) in chunks {
+            match entries.last_mut() {
+                Some(last) if last.1 == residues && last.3 + 1 == start => last.3 = start,
+                _ => entries.push((kind, residues, start, start)),
+            }
+        }
+        return entries;
+    }
+    (0..2)
+        .map(|slot| {
+            let (low, high) = range(slot);
+            (kind, vec![placements[0][slot].1], low, high)
+        })
+        .collect()
+}
+
+/// The Indel Positions text for a hit, e.g. `d: A[6]`, `d: AA[2,4]`, `d: C[3], d: E[5]`, or `[]`
+/// for an exact match; a port of matcher.format_indel_positions (without its offset).
+pub(crate) fn indel_positions(query: &[u8], matched: &[u8]) -> String {
+    let edits = indel_edits(query, matched);
+    if edits.is_empty() {
+        return String::from("[]");
+    }
+    edits
+        .iter()
+        .map(|(kind, residues, low, high)| {
+            let residues = String::from_utf8_lossy(residues);
+            if low == high {
+                format!("{}: {}[{}]", *kind as char, residues, low)
+            } else {
+                format!("{}: {}[{},{}]", *kind as char, residues, low, high)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Reported coordinates are 1-based and inclusive.
 fn hit_record(query_id: &str, peptide: &str, matched_seq: &str, mismatches: usize, encoded_start: u64) -> HitRecord {
     let protein_number = (encoded_start / PROTEIN_INDEX_MULTIPLIER) as u32;
@@ -671,7 +811,7 @@ fn extend_bidirectional<'b>(
 
 /// Dedup is by (protein, start, end), i.e. (protein, start, matched), because different seeds
 /// reach the same alignment. The `mismatches` field carries the indel count here, reusing
-/// the column.
+/// the column, and `mutated` the Indel Positions text.
 fn indel_search_peptide(
     query_id: &str,
     peptide: &str,
@@ -721,7 +861,7 @@ fn indel_search_peptide(
                         matched: Some(String::from_utf8_lossy(matched).into_owned()),
                         protein_num: Some(prot_num as u32),
                         mismatches: Some(matched.len().abs_diff(peptide_len) as i64),
-                        mutated: String::from("[]"),
+                        mutated: indel_positions(pep_bytes, matched),
                         idx_start: Some((true_start + 1) as i64),
                         idx_end: Some(end as i64),
                     });
