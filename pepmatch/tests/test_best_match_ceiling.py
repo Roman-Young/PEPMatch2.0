@@ -73,7 +73,7 @@ def test_without_a_ceiling_only_unmatchable_queries_have_no_match(fasta, tmp_pat
   long = 'M' * 40
   df = best(fasta, tmp_path, ['MKTAYIAKQRQ', long])
   assert df['Mutation Type'].to_list() == ['exact', 'no match']
-  assert "1 query had no match found (searched up to the query's length in mismatches): 2\n" in capsys.readouterr().out
+  assert "1 query had no match (searched up to the query's length in mismatches): 2\n" in capsys.readouterr().out
 
 
 def test_a_long_no_match_list_is_cut_after_ten(fasta, tmp_path, capsys):

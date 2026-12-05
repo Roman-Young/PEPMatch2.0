@@ -879,7 +879,7 @@ class Matcher:
     first by their IDs (`first_ids`, in query order)."""
     cap = self.mismatch_cap
     if cap is None:   # k=2 seeds still need one exact 2-mer, so "at any number" would overclaim
-      within = "no match found (searched up to the query's length in mismatches)"
+      within = "no match (searched up to the query's length in mismatches)"
     elif cap == 0:
       within = 'no exact match'
     else:
