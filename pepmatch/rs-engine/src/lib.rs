@@ -32,9 +32,17 @@ fn rs_match(pepidx_paths: Vec<String>, peptides: Vec<(String, String)>, max_mism
     matching::run(pepidx_paths, peptides, max_mismatches, slots).map_err(value_error)
 }
 
+/// Every protein each epitope matches within `max_mismatches`; with `fewest_only`, only those
+/// with the fewest mismatches (best match).
 #[pyfunction]
-fn rs_discontinuous(pepidx_path: &str, epitopes: Vec<(String, Vec<(char, usize)>)>, max_mismatches: usize) -> matching::Columns {
-    matching::run_discontinuous(pepidx_path, epitopes, max_mismatches)
+#[pyo3(signature = (pepidx_path, epitopes, max_mismatches, fewest_only=false))]
+fn rs_discontinuous(
+    pepidx_path: &str,
+    epitopes: Vec<(String, Vec<(char, usize)>)>,
+    max_mismatches: usize,
+    fewest_only: bool,
+) -> matching::Columns {
+    matching::run_discontinuous(pepidx_path, epitopes, max_mismatches, fewest_only)
 }
 
 /// Metadata for `protein_nums` (1-based FASTA ordinals in this index), or for every protein

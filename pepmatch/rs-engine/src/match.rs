@@ -523,11 +523,14 @@ fn unzip_records(records: Vec<HitRecord>) -> Columns {
 
 /// Discontinuous search: queries are (residue, 1-based position) constraints with no
 /// contiguous k-mer to look up, so this scans every protein, touching only the requested
-/// positions in each.
+/// positions in each. With `fewest_only` (best match) an epitope keeps only its hits with the
+/// fewest mismatches found, at most `max_mismatches`: one scan finds them whatever the budget,
+/// so best match needs no ladder of searches for epitopes.
 pub(crate) fn run_discontinuous(
     pepidx_path: &str,
     epitopes: Vec<(String, Vec<(char, usize)>)>,
     max_mismatches: usize,
+    fewest_only: bool,
 ) -> Columns {
     let index = PepIndex::open(pepidx_path);
     let seq = &index.mmap[index.seq_offset..index.seq_offset + index.seq_len];
@@ -536,6 +539,8 @@ pub(crate) fn run_discontinuous(
 
     for (query_id, residues) in &epitopes {
         let mut found = false;
+        let mut budget = max_mismatches;   // with fewest_only, the fewest found so far
+        let first_record = records.len();
         let query_str: String = residues.iter()
             .map(|(r, p)| format!("{}{}", r, p))
             .collect::<Vec<_>>()
@@ -560,7 +565,7 @@ pub(crate) fn run_discontinuous(
                 }
                 if seq[base + position - 1] as char != residue {
                     mismatches += 1;
-                    if mismatches > max_mismatches {
+                    if mismatches > budget {
                         valid = false;
                         break;
                     }
@@ -569,6 +574,10 @@ pub(crate) fn run_discontinuous(
 
             if valid {
                 found = true;
+                if fewest_only && mismatches < budget {
+                    budget = mismatches;
+                    records.truncate(first_record);   // every earlier hit had more
+                }
                 let matched_str: String = residues.iter()
                     .map(|&(_, p)| format!("{}{}", seq[base + p - 1] as char, p))
                     .collect::<Vec<_>>()

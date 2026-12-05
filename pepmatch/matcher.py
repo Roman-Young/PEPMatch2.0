@@ -539,6 +539,7 @@ class Matcher:
     linear_df = pl.DataFrame()
     discontinuous_df = pl.DataFrame()
     self._build_seconds = 0.0   # this run's builds only, if match() is called again
+    self._no_match = (0, [])    # best match: how many, and the first IDs (linear, then epitopes)
     self._announce()
     start = time.perf_counter()
 
@@ -551,17 +552,20 @@ class Matcher:
         linear_df = self._merge_short_targets(linear_df, self._short_target_search())
     linear_df = self._add_unsearchable_misses(linear_df)
 
-    if self.discontinuous_epitopes:
+    if self.discontinuous_epitopes and self.best_match:
+      discontinuous_df = self._best_match_epitopes()
+    elif self.discontinuous_epitopes:
       pepidx_path = self._index(2)
       epitopes = [
         (qid, residues) for qid, residues in self.discontinuous_epitopes.items()
       ]
       results = rs_discontinuous(pepidx_path, epitopes, self.max_mismatches)
       discontinuous_df = self._to_dataframe(results, [pepidx_path])
-      if self.best_match:
-        discontinuous_df = best_match_layout(discontinuous_df)
       if self.short_targets:   # a position list has no query span; null keeps the concat aligned
         discontinuous_df = self._with_null_span(discontinuous_df, False)
+
+    if self.best_match and self._no_match[0]:
+      self._say_no_match(*self._no_match)
 
     dfs = [d for d in [linear_df, discontinuous_df] if d.height > 0]
     df = pl.concat(dfs, how="vertical_relaxed") if dfs else linear_df
@@ -937,11 +941,34 @@ class Matcher:
 
     if exhausted:
       first = heapq.nsmallest(10, (int(qid) for qid, _ in exhausted))
-      self._say_no_match(len(exhausted), [self.query[i][0] for i in first])
+      self._no_match = (len(exhausted), [self.query[i][0] for i in first])
       picked.append(best_match_layout(self._miss_rows(exhausted)).with_columns(position))
     best = pl.concat(picked, how='vertical_relaxed').sort('Query ID')
     real_ids = pl.Series([qid for qid, _ in self.query], dtype=pl.Utf8)
     return best.with_columns(real_ids.gather(best['Query ID']).alias('Query ID'))
+
+  def _best_match_epitopes(self, chunk=256):
+    """Best match for the discontinuous epitopes: one row each, the fewest mismatches up to -m
+    (uncapped: up to every residue) with the usual tie-breakers, in query order. Their positions
+    are fixed, so indels never apply, and one scan of the proteome finds each epitope's fewest
+    mismatches whatever the budget, so there is no ladder. Searched in chunks, because an
+    epitope whose best is poor can tie in thousands of proteins before the pick."""
+    pepidx_path = self._index(2)
+    epitopes = list(self.discontinuous_epitopes.items())
+    budget = self.mismatch_cap if self.mismatch_cap is not None else max(len(r) for _, r in epitopes)
+    order = {qid: i for i, (qid, _) in enumerate(epitopes)}
+    picked = []
+    for i in range(0, len(epitopes), chunk):
+      df = self._to_dataframe(rs_discontinuous(pepidx_path, epitopes[i:i + chunk], budget, True), [pepidx_path])
+      df = df.with_columns(pl.col('Query ID').alias('real ID'),
+                           pl.col('Query ID').replace_strict(order, return_dtype=pl.Int64))
+      hits = df.filter(pl.col('Matched Sequence').is_not_null())
+      picked += [pick_best_rows(hits, 'Mismatches'), df.filter(pl.col('Matched Sequence').is_null())]
+    df = pl.concat(picked, how='vertical_relaxed').sort('Query ID')
+    missed = df.filter(pl.col('Matched Sequence').is_null())['real ID']
+    n, first = self._no_match
+    self._no_match = (n + missed.len(), (first + missed.head(10).to_list())[:10])
+    return best_match_layout(df.with_columns(pl.col('real ID').alias('Query ID')).drop('real ID'))
 
   def _say_no_match(self, n, first_ids):
     """Say how many peptides best match found no match for within its ceilings, naming the
