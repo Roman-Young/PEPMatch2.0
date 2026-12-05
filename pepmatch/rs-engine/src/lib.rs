@@ -15,9 +15,8 @@ fn rs_version() -> &'static str {
 }
 
 #[pyfunction]
-#[pyo3(signature = (fasta_path, k, output_path, max_slice_occurrences=None))]
-fn rs_preprocess(fasta_path: &str, k: usize, output_path: &str, max_slice_occurrences: Option<usize>) {
-    preprocess::run(fasta_path, k, output_path, max_slice_occurrences);
+fn rs_preprocess(fasta_path: &str, k: usize, output_path: &str) {
+    preprocess::run(fasta_path, k, output_path);
 }
 
 fn value_error(e: String) -> PyErr {
