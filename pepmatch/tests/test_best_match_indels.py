@@ -1,4 +1,5 @@
 import random
+from itertools import combinations
 
 import polars as pl
 import pytest
@@ -119,6 +120,30 @@ def test_a_mismatch_and_an_indel_tied_on_everything_go_to_the_mismatch(tmp_path)
   path.write_text(f'{header(1, "A")}\nGGGGMKTAYIAKQRQIWFGGGG\n{header(2, "B")}\nGGGGMKTAYIKQRQISFGGGG\n')
   row = best(path, tmp_path, [BASE]).row(0, named=True)
   assert (row['Protein ID'], row['Mutation Type'], row['Mutated Positions']) == ('P00001.1', 'mismatch', '[13]')
+
+
+def test_the_full_tie_goes_to_the_mismatch_even_when_the_indel_comes_first(tmp_path):
+  # The mirror of the test above: the deletion is in protein 1, so protein order alone would
+  # pick it.
+  path = tmp_path / 'tie.fasta'
+  path.write_text(f'{header(1, "B")}\nGGGGMKTAYIKQRQISFGGGG\n{header(2, "A")}\nGGGGMKTAYIAKQRQIWFGGGG\n')
+  row = best(path, tmp_path, [BASE]).row(0, named=True)
+  assert (row['Protein ID'], row['Mutation Type'], row['Mutated Positions']) == ('P00002.1', 'mismatch', '[13]')
+
+
+def test_a_full_tie_between_indel_rows_does_not_depend_on_unrelated_proteins(tmp_path):
+  # A deletion in protein 1 and an insertion in protein 2 tie on everything. Indel rows came
+  # out in seed order, and the seeds are the rarest tiles, so proteins that never match the
+  # query could change which row won. Now the first protein wins either way.
+  query = 'MKTAYIWAKQRQISF'
+  pair = f'{header(1, "A")}\nGGGGMKTAYIAKQRQISFGGGG\n{header(2, "B")}\nCCCCMKTAYIWAKQRQIGSFCCCC\n'
+  rows = []
+  for extra in (0, 4):
+    path = tmp_path / f'p{extra}.fasta'
+    path.write_text(pair + ''.join(f'{header(3 + i, f"H{i}")}\nHHHHIWAKQHHHH\n' for i in range(extra)))
+    row = best(path, tmp_path / f'idx{extra}', [query]).row(0, named=True)
+    rows.append((row['Protein ID'], row['Mutation Type'], row['Mutated Positions']))
+  assert rows == [('P00001.1', 'deletion', 'd: W[7]')] * 2
 
 
 def test_the_tie_breakers_apply_across_kinds(tmp_path):
@@ -267,3 +292,109 @@ def test_best_match_finds_the_fewest_edits_of_either_kind(tmp_path, seed):
         assert (row['Mutation Type'] == 'deletion') == (len(m) < len(q))
       else:
         assert row['Mutation Type'] == ('exact' if expected == 0 else 'no match')
+
+
+# An oracle that shares no code with the search: it enumerates every window of every protein,
+# with its own interior-indel check, over short and long queries and proteins whose headers
+# vary on every tie-breaker, and checks the reported row against the fewest edits and the
+# whole tie chain. A full tie between indel rows goes to the first protein, then the leftmost
+# window; a full tie between mismatch rows may go to any of them (their order follows the seeds).
+
+def random_proteome(rng, alphabet, n=25):
+  proteins, genes_seen = [], set()
+  for i in range(n):
+    db, isoform = rng.choice(['sp', 'sp', 'tr']), rng.random() < 0.2
+    pid = f'P{i:05d}' + ('-2' if isoform else '')
+    gene, pe, fragment = rng.choice([f'G{g}' for g in range(10)] + ['']), rng.randint(1, 5), rng.random() < 0.2
+    name = f'Protein {i}' + (' (Fragment)' if fragment else '')
+    priority = db == 'sp' and not isoform and gene != '' and gene not in genes_seen
+    if priority:
+      genes_seen.add(gene)
+    proteins.append(dict(
+      seq=''.join(rng.choice(alphabet) for _ in range(rng.randint(25, 80))), pid=pid,
+      header=f'>{db}|{pid}|X{i}_HUMAN {name} OS=Homo sapiens OX=9606{f" GN={gene}" if gene else ""} PE={pe} SV=1',
+      chain=(-priority, -(not isoform), -(db == 'sp'), pe, -(not fragment))))
+  return proteins
+
+
+def interior_edit(longer, shorter):
+  """True if removing len(longer) - len(shorter) interior residues of `longer` gives `shorter`."""
+  return any(''.join(c for i, c in enumerate(longer) if i not in drop) == shorter
+             for drop in map(set, combinations(range(1, len(longer) - 1), len(longer) - len(shorter))))
+
+
+def every_hit(query, proteins):
+  """(edits, kind, protein, start, window), kind 0 for mismatches (any count), 1 for indels (1-2)."""
+  L, hits = len(query), []
+  for n, protein in enumerate(proteins):
+    seq = protein['seq']
+    hits += [(sum(a != b for a, b in zip(query, seq[i:i + L])), 0, n, i, seq[i:i + L]) for i in range(len(seq) - L + 1)]
+    for e in (1, 2):
+      for width in (L - e, L + e):
+        for i in range(len(seq) - width + 1) if width > 1 else ():
+          window = seq[i:i + width]
+          if window[0] == query[0] and window[-1] == query[-1] and (
+              interior_edit(query, window) if width < L else interior_edit(window, query)):
+            hits.append((e, 1, n, i, window))
+  return hits
+
+
+def oracle_queries(rng, proteins, alphabet, n=80):
+  queries = []
+  for _ in range(n):
+    if rng.random() < 0.25:
+      queries.append(''.join(rng.choice(alphabet) for _ in range(rng.randint(2, 8))))
+      continue
+    seq = rng.choice(proteins)['seq']
+    L = rng.randint(6, 16)
+    s = rng.randrange(len(seq) - L)
+    q = list(seq[s:s + L])
+    kind = rng.choice(['subs', 'deletions', 'insertions', 'mixed', 'none'])
+    if kind in ('subs', 'mixed'):
+      for i in rng.sample(range(L), rng.randint(1, 3)):
+        q[i] = rng.choice(alphabet)
+    if kind in ('deletions', 'mixed'):
+      for _ in range(rng.randint(1, 2)):
+        q.insert(rng.randint(1, len(q) - 1), rng.choice(alphabet))
+    if kind == 'insertions':
+      for _ in range(rng.randint(1, 2)):
+        del q[rng.randint(1, len(q) - 2)]
+    queries.append(''.join(q))
+  return queries + queries[:3]   # repeats
+
+
+@pytest.mark.parametrize('seed, alphabet', [(0, 'ACDEFGHIKLMNPQRSTVWY'), (1, 'ACDG'), (2, 'ACDEFGHIKLMNPQRSTVWY')])
+def test_best_match_against_an_independent_oracle(tmp_path, seed, alphabet):
+  rng = random.Random(seed)
+  proteins = random_proteome(rng, alphabet)
+  path = tmp_path / 'r.fasta'
+  path.write_text(''.join(f"{p['header']}\n{p['seq']}\n" for p in proteins))
+  queries = oracle_queries(rng, proteins, alphabet)
+  hits = {q: every_hit(q, proteins) for q in set(queries)}
+  pid_number = {p['pid']: n for n, p in enumerate(proteins)}
+
+  def rank(hit):   # edits, the chain, mismatch first
+    return (hit[0], *proteins[hit[2]]['chain'], hit[1])
+
+  for mismatch_cap, indel_cap in [(None, None), (0, None), (None, 0), (1, 1), (0, 1), (2, 2)]:
+    df = best(path, tmp_path, queries, max_mismatches=mismatch_cap, max_indels=indel_cap, sequence_version=False)
+    assert df['Query Sequence'].to_list() == queries
+    indel_ceiling = 2 if indel_cap is None else indel_cap
+    for q, row in zip(queries, df.iter_rows(named=True)):
+      allowed = sorted((h for h in hits[q] if (h[1] == 0 and (mismatch_cap is None or h[0] <= mismatch_cap))
+                        or (h[1] == 1 and h[0] <= indel_ceiling)), key=rank)
+      context = (q, mismatch_cap, indel_cap, row)
+      if row['Mutation Type'] == 'no match':
+        assert not allowed or allowed[0][0] > len(q) // 2 - 1, context   # missed only past the guarantee
+        continue
+      kind = int(row['Mutation Type'] in ('insertion', 'deletion'))
+      got = (row['Mutations'], kind, pid_number[row['Protein ID']], row['Index start'] - 1, row['Matched Sequence'])
+      assert got in allowed, context   # a real hit, within the ceilings
+      if allowed[0][0] > len(q) // 2 - 1:
+        continue   # past the guarantee a closer match may be missed by design
+      assert rank(got) == rank(allowed[0]), (context, allowed[0])
+      if kind:   # a full tie between indel rows: the first protein, then the leftmost window
+        assert got == min(h for h in allowed if rank(h) == rank(got)), context
+        assert row['Mutation Type'] == ('deletion' if len(got[4]) < len(q) else 'insertion'), context
+      else:
+        assert row['Mutation Type'] == ('exact' if got[0] == 0 else 'mismatch'), context

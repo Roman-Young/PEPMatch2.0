@@ -18,8 +18,9 @@ from pepmatch import Matcher
 # an engine that pairs budget splits in another order, or dedups hits without the protein, fails
 # on them.
 # Re-recorded for per-length k (same rows as the v1.17.2 record; queries now come back in input
-# order and three queries list their hits in another order). Regenerate only for a deliberate
-# output change:
+# order and three queries list their hits in another order), and again when each query's hits
+# came to be listed by protein, then position, instead of in seed order (same rows; seed order
+# followed the proteome's k-mer counts). Regenerate only for a deliberate output change:
 #   python pepmatch/tests/test_indel_golden.py --write
 DATA = Path(__file__).parent / 'data'
 EXPECTED = DATA / 'indel_golden_expected.csv'

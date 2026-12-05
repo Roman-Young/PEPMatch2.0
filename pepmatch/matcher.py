@@ -224,7 +224,7 @@ def best_match_rounds(length, mismatch_cap=None, indel_cap=None):
   left, and the mismatch ladder (best_match_budgets) carries on. With indels off this is the
   mismatch ladder alone."""
   ladder = best_match_budgets(length, mismatch_cap)
-  indels = BEST_MATCH_MAX_INDELS if indel_cap is None else min(indel_cap, BEST_MATCH_MAX_INDELS)
+  indels = best_match_indel_ceiling(indel_cap)
   if indels == 0:
     return [(budget, None) for budget in ladder]
   rounds = []
@@ -234,6 +234,11 @@ def best_match_rounds(length, mismatch_cap=None, indel_cap=None):
     if (mismatches, indel) != (None, None):
       rounds.append((mismatches, indel))
   return rounds + [(budget, None) for budget in ladder if budget > BEST_MATCH_MAX_INDELS]
+
+
+def best_match_indel_ceiling(indel_cap):
+  """How many indels best match searches up to: -i, or BEST_MATCH_MAX_INDELS when not given."""
+  return BEST_MATCH_MAX_INDELS if indel_cap is None else min(indel_cap, BEST_MATCH_MAX_INDELS)
 
 
 def index_ks(lengths, edits=0, best_match=False, mismatch_cap=None, indel_cap=None):
@@ -319,7 +324,8 @@ def check_search_options(max_mismatches=None, max_indels=None, best_match=False,
   if max_indels > 2:
     raise ValueError('max_indels > 2 is not yet supported. Only max_indels<=2 has been validated.')
   if max_indels > 0 and max_mismatches > 0 and not best_match:   # best match takes both as ceilings
-    raise ValueError('max_indels and max_mismatches are mutually exclusive.')
+    raise ValueError('max_indels and max_mismatches are mutually exclusive (except with best_match, '
+                     'where both are ceilings).')
   if max_indels > 0 and counts_only:
     raise ValueError('max_indels and counts_only are not yet supported together.')
   if counts_only and best_match:
@@ -621,7 +627,7 @@ class Matcher:
 
   def _best_match_mode(self):
     """The kind of search, for the Queries line, when it is best match with its ceilings."""
-    mismatches, indels = self.mismatch_cap, self._indel_ceiling()
+    mismatches, indels = self.mismatch_cap, best_match_indel_ceiling(self.indel_cap)
     if not indels:
       if mismatches == 0:
         return 'best match (exact only)'
@@ -634,9 +640,6 @@ class Matcher:
     kinds.append(f'up to {_count(indels, "indel")}')
     return f'best match (fewest edits: {" or ".join(kinds)})'
 
-  def _indel_ceiling(self):
-    """How many indels best match searches up to: -i, or BEST_MATCH_MAX_INDELS when not given."""
-    return BEST_MATCH_MAX_INDELS if self.indel_cap is None else min(self.indel_cap, BEST_MATCH_MAX_INDELS)
 
   def _slots(self, queries, edits, action='Searching', is_indels=False):
     """The indexes `queries` are searched against, one per k, and for each query the position
@@ -942,13 +945,18 @@ class Matcher:
   def _say_no_match(self, n, first_ids):
     """Say how many peptides best match found no match for within its ceilings, naming the
     first by their IDs (`first_ids`, in query order)."""
-    mismatches, indels = self.mismatch_cap, self._indel_ceiling()
-    indel_text = _count(indels, 'indel') if indels else ''
+    mismatches, indels = self.mismatch_cap, best_match_indel_ceiling(self.indel_cap)
     if mismatches is None:   # k=2 seeds still need one exact 2-mer, so "at any number" would overclaim
-      searched = " / ".join(["the query's length in mismatches"] + [indel_text] * bool(indels))
-      within = f'no match (searched up to {searched})'
-    elif mismatches or indels:
-      kinds = [_count(mismatches, 'mismatch', 'mismatches')] * bool(mismatches) + [indel_text] * bool(indels)
+      kinds = ["the query's length in mismatches"]
+    elif mismatches:
+      kinds = [_count(mismatches, 'mismatch', 'mismatches')]
+    else:
+      kinds = []
+    if indels:
+      kinds.append(_count(indels, 'indel'))
+    if mismatches is None:
+      within = f'no match (searched up to {" / ".join(kinds)})'
+    elif kinds:
       within = f'no match within {" / ".join(kinds)}'
     else:
       within = 'no exact match'
