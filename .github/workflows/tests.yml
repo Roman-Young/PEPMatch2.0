@@ -66,6 +66,8 @@ jobs:
             test-file: pepmatch/tests/test_metadata_source.py
           - name: Preprocess For Search
             test-file: pepmatch/tests/test_preprocess_for_search.py
+          - name: Budget Defaults
+            test-file: pepmatch/tests/test_budget_defaults.py
 
     steps:
     - name: Checkout Code

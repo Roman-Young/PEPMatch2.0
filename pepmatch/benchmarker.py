@@ -5,11 +5,10 @@ class Benchmarker:
   def __init__(self, benchmark, query, proteome, lengths, max_mismatches, method_parameters):
     self.proteome = str(proteome)
     self.best_match = max_mismatches == -1   # the benchmark parameters' code for best match
-    self.mm = 0 if self.best_match else max_mismatches
     self.matcher = Matcher(
       query=str(query),
       proteome_file=self.proteome,
-      max_mismatches=self.mm,
+      max_mismatches=None if self.best_match else max_mismatches,   # best match: no ceiling
       best_match=self.best_match,
       output_format='dataframe',
       sequence_version=False

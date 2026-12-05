@@ -212,10 +212,12 @@ def index_ks(lengths, edits=0, best_match=False):
   return sorted({k_for(length, edits) for length in lengths})
 
 
-def check_search_options(max_mismatches=0, max_indels=0, best_match=False, counts_only=False):
-  """Raise a ValueError for a combination of search options that is not supported."""
-  if max_mismatches < 0 or max_indels < 0:
+def check_search_options(max_mismatches=None, max_indels=None, best_match=False, counts_only=False):
+  """Raise a ValueError for a combination of search options that is not supported. A budget
+  of None was not passed, and counts as 0."""
+  if any(budget is not None and budget < 0 for budget in (max_mismatches, max_indels)):
     raise ValueError('max_mismatches and max_indels must be >= 0.')
+  max_mismatches, max_indels = max_mismatches or 0, max_indels or 0
   if max_indels > 2:
     raise ValueError('max_indels > 2 is not yet supported. Only max_indels<=2 has been validated.')
   if max_indels > 0 and max_mismatches > 0:
@@ -236,8 +238,8 @@ class Matcher:
     self,
     query,
     proteome_file,
-    max_mismatches=0,
-    max_indels=0,
+    max_mismatches=None,
+    max_indels=None,
     preprocessed_files_path='.',
     best_match=False,
     output_format='dataframe',
@@ -253,7 +255,11 @@ class Matcher:
       raise ValueError('short_targets and best_match are not yet supported together.')
     if short_targets and counts_only:
       raise ValueError('short_targets and counts_only are not yet supported together.')
-    self.max_indels = max_indels
+    # A budget that was not passed is None. Best match takes the budgets as ceilings, where
+    # a given 0 turns that kind of edit off and None leaves it uncapped; every other search
+    # reads them through max_mismatches / max_indels, where not passed means 0.
+    self.mismatch_cap, self.indel_cap = max_mismatches, max_indels
+    self.max_mismatches, self.max_indels = max_mismatches or 0, max_indels or 0
 
     if output_format not in VALID_OUTPUT_FORMATS:
       raise ValueError(
@@ -263,7 +269,6 @@ class Matcher:
     self.proteome_file = str(proteome_file)
     # A custom name must match the one given to Preprocessor, which names the index files.
     self.proteome_name = proteome_name or Path(proteome_file).stem
-    self.max_mismatches = max_mismatches
     self.preprocessed_files_path = preprocessed_files_path
     self.best_match = best_match
     self.output_format = output_format
