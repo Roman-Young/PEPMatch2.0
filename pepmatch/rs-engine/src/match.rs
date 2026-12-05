@@ -817,9 +817,9 @@ fn extend_bidirectional<'b>(
 /// Dedup is by (protein, start, end), i.e. (protein, start, matched), because different seeds
 /// reach the same alignment. Rows come out in (protein, start, end) order, not seed order: the
 /// seeds are the rarest tiles, so seed order -- and best match's pick among full ties -- would
-/// change with the proteome's k-mer counts. The `mismatches` field carries the indel count here, reusing
-/// the column, and `mutated` the Indel Positions text (left empty without `with_positions`,
-/// for the short-target pass, which labels its hits itself).
+/// change with the proteome's k-mer counts. The `mismatches` field carries the indel count
+/// here, reusing the column, and `mutated` the Indel Positions text (left empty without
+/// `with_positions`, for the short-target pass, which labels its hits itself).
 fn indel_search_peptide(
     query_id: &str,
     peptide: &str,

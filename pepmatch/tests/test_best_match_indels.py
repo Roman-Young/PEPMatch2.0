@@ -298,7 +298,7 @@ def test_best_match_finds_the_fewest_edits_of_either_kind(tmp_path, seed):
 # with its own interior-indel check, over short and long queries and proteins whose headers
 # vary on every tie-breaker, and checks the reported row against the fewest edits and the
 # whole tie chain. A full tie between indel rows goes to the first protein, then the leftmost
-# window; a full tie between mismatch rows may go to any of them (their order follows the seeds).
+# window; which of fully tied mismatch rows wins is not checked here (see test_per_length_k).
 
 def random_proteome(rng, alphabet, n=25):
   proteins, genes_seen = [], set()
@@ -363,7 +363,9 @@ def oracle_queries(rng, proteins, alphabet, n=80):
   return queries + queries[:3]   # repeats
 
 
-@pytest.mark.parametrize('seed, alphabet', [(0, 'ACDEFGHIKLMNPQRSTVWY'), (1, 'ACDG'), (2, 'ACDEFGHIKLMNPQRSTVWY')])
+# The 4-letter alphabet is what makes fully tied indel rows; seeds 1 and 7 each give several.
+@pytest.mark.parametrize('seed, alphabet', [(0, 'ACDEFGHIKLMNPQRSTVWY'), (1, 'ACDG'), (2, 'ACDEFGHIKLMNPQRSTVWY'),
+                                            (7, 'ACDG')])
 def test_best_match_against_an_independent_oracle(tmp_path, seed, alphabet):
   rng = random.Random(seed)
   proteins = random_proteome(rng, alphabet)
@@ -398,3 +400,19 @@ def test_best_match_against_an_independent_oracle(tmp_path, seed, alphabet):
         assert row['Mutation Type'] == ('deletion' if len(got[4]) < len(q) else 'insertion'), context
       else:
         assert row['Mutation Type'] == ('exact' if got[0] == 0 else 'mismatch'), context
+
+
+@pytest.mark.parametrize('max_indels', [1, 2])
+def test_plain_indel_rows_are_listed_by_protein_then_position(tmp_path, max_indels):
+  # Not by seed: the seeds are the rarest tiles, so their order follows the proteome's counts.
+  # Protein IDs here are P00000.. in FASTA order, so sorting by ID is sorting by protein.
+  rng = random.Random(5)
+  proteins = random_proteome(rng, 'ACDG')
+  path = tmp_path / 'r.fasta'
+  path.write_text(''.join(f"{p['header']}\n{p['seq']}\n" for p in proteins))
+  queries = oracle_queries(rng, proteins, 'ACDG')
+  df = Matcher(query=queries, proteome_file=str(path), preprocessed_files_path=str(tmp_path),
+               max_indels=max_indels, sequence_version=False).match().filter(pl.col('Matched Sequence').is_not_null())
+  assert df.height > len(queries)   # several hits per query to order
+  keys = df.select('Query ID', pl.col('Protein ID').str.slice(0, 6), 'Index start', 'Index end')
+  assert keys.equals(keys.sort(pl.col('Query ID').cast(pl.Int64), 'Protein ID', 'Index start', 'Index end', maintain_order=True))

@@ -255,7 +255,9 @@ def index_ks(lengths, edits=0, best_match=False, mismatch_cap=None, indel_cap=No
 def pick_best_rows(df, edit_col):
   """One row per Query ID, the best: fewest edits (`edit_col`), then gene priority, canonical
   (unhyphenated) Protein ID, SwissProt reviewed, protein existence level and non-fragment,
-  then the first row. One stable sort and a scan for each Query ID's first row, in place of a
+  then the first row in engine order (indel rows: by protein, then position; mismatch rows: by
+  the first full-seeding tile they hold, then position). One stable sort and a scan for each
+  Query ID's first row, in place of a
   filter per criterion. Missing metadata sorts last, so it loses a tie but never drops a query;
   a hit with no Protein Name ties with a Fragment, as in the old chain. Rows come out ordered by
   Query ID."""
@@ -639,7 +641,6 @@ class Matcher:
       kinds.append(f'up to {_count(mismatches, "mismatch", "mismatches")}')
     kinds.append(f'up to {_count(indels, "indel")}')
     return f'best match (fewest edits: {" or ".join(kinds)})'
-
 
   def _slots(self, queries, edits, action='Searching', is_indels=False):
     """The indexes `queries` are searched against, one per k, and for each query the position
