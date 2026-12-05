@@ -405,10 +405,10 @@ class Matcher:
     ]
 
   def _set_aside_unsearchable(self):
-    """Remove the linear queries that cannot be searched -- empty, containing whitespace or
-    '>', or an epitope with a negative position -- and warn about them. They are reported as
-    misses instead of stopping the run. Each also records how many searchable queries came
-    before it, so its miss row can go back in its place."""
+    """Remove the linear queries that cannot be searched -- empty, containing whitespace, '>'
+    or a non-ASCII character, or an epitope with a negative position -- and warn about them.
+    They are reported as misses instead of stopping the run. Each also records how many
+    searchable queries came before it, so its miss row can go back in its place."""
     searchable, unsearchable = [], []
     for qid, seq in self.query:
       if (qid, seq) in self._negative_epitopes:
@@ -417,6 +417,8 @@ class Matcher:
         reason = 'is empty or contains whitespace'
       elif '>' in seq:   # a FASTA header in a .txt query file
         reason = "contains '>' (a FASTA header in a .txt file?)"
+      elif not seq.isascii():   # no residue letter is; the engine compares bytes
+        reason = 'contains a non-ASCII character'
       else:
         searchable.append((qid, seq))
         continue

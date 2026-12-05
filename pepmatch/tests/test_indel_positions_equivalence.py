@@ -113,7 +113,7 @@ def test_documented_examples(query, matched, expected):
 
 
 def test_annotation_follows_the_query_not_just_the_matched_peptide(tmp_path):
-  """_to_dataframe annotates each distinct (query, matched) pair once. Rows sharing a pair
+  """The engine annotates each hit from its own (query, matched) pair. Rows sharing a pair
   (the same peptide in two proteins) must share the annotation, two queries matching the
   same peptide must not, and a query with no hit stays null."""
   fasta = tmp_path / 'p.fasta'
@@ -193,3 +193,12 @@ def test_engine_positions_unrelated_short_and_exact_pairs():
 ])
 def test_engine_documented_examples(query, matched, expected):
   assert rs_indel_positions([(query, matched)]) == [expected]
+
+
+@pytest.mark.parametrize('n', [3, 4, 5, 12])
+def test_more_than_two_edits_is_empty_and_quick(n):
+  # The search never allows more than two indels; the formatter must not list C(L, n)
+  # placements (a homopolymer made this take seconds and gigabytes) or write a partial note.
+  query = 'A' * 40
+  assert rs_indel_positions([(query, query[:-n]), (query[:-n], query), ('ACDEFGHIKL', 'ACGHIKL')]) \
+    == ['[]', '[]', '[]']

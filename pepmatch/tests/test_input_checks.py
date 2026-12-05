@@ -190,6 +190,15 @@ def test_an_unsearchable_query_is_a_miss_and_does_not_stop_the_run(tmp_path, cap
   assert '1 query(s) cannot be searched' in out and 'is empty or contains whitespace' in out
 
 
+@pytest.mark.parametrize('mode', [dict(), dict(max_indels=1), dict(best_match=True)])
+def test_a_non_ascii_query_is_a_miss(tmp_path, capsys, mode):
+  # The engine compares bytes, so a multi-byte letter would be split in Indel Positions.
+  df = search(proteome(tmp_path), tmp_path, ['MKTAYIAKQ', 'MKTAÉYIAKQ'], **mode)
+  assert hits(df) == [('MKTAYIAKQ', 'P11111.1', 1)]
+  assert df.filter(pl.col('Query Sequence') == 'MKTAÉYIAKQ')['Matched Sequence'].to_list() == [None]
+  assert 'contains a non-ASCII character' in capsys.readouterr().out
+
+
 def test_an_unsearchable_query_does_not_lower_k_for_the_rest(tmp_path, capsys):
   # An empty query used to make the shortest length 0 and drag the batch down to k=2.
   search(proteome(tmp_path), tmp_path, ['MKTAYIAKQ', ''])

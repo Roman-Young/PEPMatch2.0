@@ -424,8 +424,13 @@ fn indel_edits(query: &[u8], matched: &[u8]) -> Vec<(u8, Vec<u8>, usize, usize)>
 }
 
 /// The Indel Positions text for a hit, e.g. `d: A[6]`, `d: AA[2,4]`, `d: C[3], d: E[5]`, or `[]`
-/// for an exact match; a port of matcher.format_indel_positions (without its offset).
+/// for an exact match; a port of matcher.format_indel_positions (without its offset). More than
+/// two edits is `[]`: the search never allows it, the format only describes one or two, and
+/// listing the placements grows as C(L, n).
 pub(crate) fn indel_positions(query: &[u8], matched: &[u8]) -> String {
+    if query.len().abs_diff(matched.len()) > 2 {
+        return String::from("[]");
+    }
     let edits = indel_edits(query, matched);
     if edits.is_empty() {
         return String::from("[]");
@@ -811,12 +816,14 @@ fn extend_bidirectional<'b>(
 
 /// Dedup is by (protein, start, end), i.e. (protein, start, matched), because different seeds
 /// reach the same alignment. The `mismatches` field carries the indel count here, reusing
-/// the column, and `mutated` the Indel Positions text.
+/// the column, and `mutated` the Indel Positions text (left empty without `with_positions`,
+/// for the short-target pass, which labels its hits itself).
 fn indel_search_peptide(
     query_id: &str,
     peptide: &str,
     indels_allowed: usize,
     index: &PepIndex,
+    with_positions: bool,
 ) -> Vec<HitRecord> {
     let pep_bytes = peptide.as_bytes();
     let peptide_len = pep_bytes.len();
@@ -861,7 +868,7 @@ fn indel_search_peptide(
                         matched: Some(String::from_utf8_lossy(matched).into_owned()),
                         protein_num: Some(prot_num as u32),
                         mismatches: Some(matched.len().abs_diff(peptide_len) as i64),
-                        mutated: indel_positions(pep_bytes, matched),
+                        mutated: if with_positions { indel_positions(pep_bytes, matched) } else { String::new() },
                         idx_start: Some((true_start + 1) as i64),
                         idx_end: Some(end as i64),
                     });
@@ -968,7 +975,7 @@ pub(crate) fn run_indel(
     slots: Option<Vec<u8>>,
 ) -> Result<SlotColumns, String> {
     search_all(&pepidx_paths, &peptides, &slots, |query_id, peptide, index| {
-        indel_search_peptide(query_id, peptide, indels_allowed, index)
+        indel_search_peptide(query_id, peptide, indels_allowed, index, true)
     })
 }
 
@@ -1047,7 +1054,7 @@ pub(crate) fn run_short_target_match(
             // Same conversion the entries took through rs_short_proteins before this function.
             let entry = String::from_utf8_lossy(&proteome.mmap[proteome.seq_offset + base..proteome.seq_offset + end]);
             let records = if indels {
-                indel_search_peptide("", &entry, edits, &queries)
+                indel_search_peptide("", &entry, edits, &queries, false)
             } else {
                 search_peptide("", &entry, queries.k, edits, &queries)
             };
