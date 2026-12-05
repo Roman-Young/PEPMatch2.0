@@ -169,7 +169,7 @@ df = Matcher(
   max_mismatches=1
 ).match()
 ```
-Two columns, `Query start` and `Query end`, give the 1-based span of the query each hit covers; a forward hit spans the whole query. The forward rows are unchanged, and each query's reverse rows follow its own rows. A warning flags hits that share fewer than 5 residues with their query, since sequences that short often occur in a query by chance. Not yet done in `best_match` or `counts_only`, or for discontinuous epitopes.
+Two columns, `Query start` and `Query end`, give the 1-based span of the query each hit covers; a forward hit spans the whole query. The forward rows are unchanged, and each query's reverse rows follow its own rows. As for a short query, an entry shorter than 2 × (edits + 1) residues (a 5-residue entry with 2 mismatches) is searched with a recall warning: an exact placement is always found, some with edits may be missed. A warning also flags hits that share fewer than 5 residues with their query, since sequences that short often occur in a query by chance. Not yet done in `best_match` or `counts_only`, or for discontinuous epitopes.
 
 #### Query Input Formats
 

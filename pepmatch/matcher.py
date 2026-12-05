@@ -714,8 +714,9 @@ class Matcher:
   def _count(self):
     """Hits per (peptide, mismatch or indel level), each peptide counted at its own k: one row
     per level with a hit, or one row with no level and Count 0 for a peptide with none. The
-    counts come from the search's own matching, so they equal the rows the search returns per
-    level; memory is O(unique queries), independent of the number of hits."""
+    counts come from the forward search's own matching, so they equal its rows per level (the
+    reverse search's rows are not counted yet); memory is O(unique queries), independent of the
+    number of hits."""
     schema = self._count_schema()
     if not self.query:   # counts are kept only for linear peptides
       return pl.DataFrame(schema=schema)
@@ -740,8 +741,6 @@ class Matcher:
     is_indels = self.max_indels > 0
     edits = self.max_indels if is_indels else self.max_mismatches
     longest = max(len(seq) for _, seq in self.query)
-    if longest <= MIN_TARGET_LEN:   # no entry is both long enough and shorter than a query
-      return None
     # Any of this proteome's indexes holds every entry's sequence, and they all number the
     # proteins the same way; the forward search has just made its smallest-k one ready.
     pepidx_path = self._index(min(self.index_ks()))

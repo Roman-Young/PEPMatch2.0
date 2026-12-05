@@ -318,6 +318,17 @@ def test_a_long_entry_is_searched_at_the_k_cap(tmp_path):
   assert hits(df) == [('T.1', target, 0, '[]', 1, 25, 6, 30)]
 
 
+def test_reverse_hits_land_on_the_right_queries_among_duplicates_and_set_asides(tmp_path):
+  # Short queries left out of the queries index, set-aside ones, and a repeated query with a
+  # repeated ID: each reverse hit still names its own query, in query order.
+  queries = tmp_path / 'q.fasta'
+  queries.write_text(f'>s\nWWWWWW\n>x\n\n>q\n{QUERY}\n>t\nGGGGG\n>q\n{QUERY}\n>q\nSFVKSHFSRQLEE\n')
+  df = search(tmp_path, {'N9': QUERY[3:12], 'X': 'C' * 30}, query=str(queries))
+  assert df.select('Query ID', 'Query Sequence', 'Matched Sequence', 'Query start').rows() == [
+    ('s', 'WWWWWW', None, None), ('x', '', None, None), ('q', QUERY, QUERY[3:12], 4),
+    ('t', 'GGGGG', None, None), ('q', QUERY, QUERY[3:12], 4), ('q', 'SFVKSHFSRQLEE', None, None)]
+
+
 def test_best_match_does_not_search_in_reverse(tmp_path, capsys):
   df = search(tmp_path, {'T': QUERY[2:12]}, best_match=True)
   assert 'Query start' not in df.columns and df['Mutation Type'].to_list() == ['no match']
