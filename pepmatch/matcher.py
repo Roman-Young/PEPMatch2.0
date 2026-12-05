@@ -389,7 +389,8 @@ class Matcher:
 
     self.query = self._parse_query(query)
     self.discontinuous_epitopes = self._find_discontinuous_epitopes()
-    if self.max_indels > 0 and self.discontinuous_epitopes and not best_match:   # best match: epitopes use -m
+    if self.max_indels > 0 and self.discontinuous_epitopes and not best_match and not counts_only:
+      # best match searches epitopes with -m alone, and counts never count them
       raise ValueError('max_indels and discontinuous epitopes are not supported together.')
     self.query = self._clean_query()
     self.unsearchable = self._set_aside_unsearchable()
@@ -467,7 +468,10 @@ class Matcher:
         continue
       unsearchable.append((qid, seq, reason, len(searchable)))
     if unsearchable:
-      fate = 'are counted as 0' if self.counts_only else 'are reported as misses'
+      fate = 'are reported as misses'
+      if self.counts_only:   # epitopes are never counted, valid or not
+        fate = 'are counted as 0' + (', except epitopes, which are not counted'
+                                     if any((q, s) in self._negative_epitopes for q, s, _, _ in unsearchable) else '')
       print(f'Warning: {len(unsearchable)} query(s) cannot be searched and {fate}:')
       for qid, seq, reason, _ in unsearchable[:10]:
         print(f'  {qid} ({seq!r}) {reason}')
@@ -487,17 +491,25 @@ class Matcher:
       misses = misses.with_columns(pl.lit('[]').alias('Mutated Positions'))
     return pl.concat([empty, misses], how='diagonal_relaxed').select(empty.columns)
 
+  def _unsearchable_rows(self):
+    """The set-aside queries that get a row: all of them, except that counts never count an
+    epitope, so one with a bad position gets no row there either."""
+    if not self.counts_only:
+      return self.unsearchable
+    return [u for u in self.unsearchable if (u[0], u[1]) not in self._negative_epitopes]
+
   def _add_unsearchable_misses(self, df):
     """`df` with a miss row for each query _set_aside_unsearchable removed, each in its place
     in query order."""
-    if not self.unsearchable:
+    unsearchable = self._unsearchable_rows()
+    if not unsearchable:
       return df
     is_indels = self.max_indels > 0 and not self.best_match
     if self.counts_only:   # a count of 0, as for a searched query with no hits
-      misses = pl.DataFrame([(q, s, None, 0) for q, s, _, _ in self.unsearchable],
+      misses = pl.DataFrame([(q, s, None, 0) for q, s, _, _ in unsearchable],
                             schema=self._count_schema(), orient='row')
     else:
-      misses = self._miss_rows([(q, s) for q, s, _, _ in self.unsearchable], is_indels)
+      misses = self._miss_rows([(q, s) for q, s, _, _ in unsearchable], is_indels)
     if self.best_match:
       misses = best_match_layout(misses)
     if self.short_targets:
@@ -518,7 +530,7 @@ class Matcher:
     if df['_order'].max() != 2 * runs[-1]:   # not one run per query: keep the misses last
       return pl.concat([df.drop('_order'), misses], how='vertical_relaxed')
     order = [2 * runs[before] - 1 if before < len(runs) else 2 * runs[-1] + 1
-             for _, _, _, before in self.unsearchable]
+             for _, _, _, before in unsearchable]
     misses = misses.with_columns(pl.Series('_order', order, dtype=pl.Int64))
     return pl.concat([df, misses], how='vertical_relaxed').sort('_order', maintain_order=True).drop('_order')
 
@@ -620,7 +632,7 @@ class Matcher:
     if self.counts_only and not self.query and not self.unsearchable:
       print(f'Count done in {elapsed(start)}: no linear peptides to count')
     elif self.counts_only:   # epitopes are not counted, so they are not among the queries
-      total = len(self.query) + len(self.unsearchable)
+      total = len(self.query) + len(self._unsearchable_rows())
       key = [pl.col('Query ID').cast(pl.Utf8), pl.col('Query Sequence').cast(pl.Utf8)]
       counted = df.filter(pl.col('Count') > 0).select(*key, 'Count')
       queries = pl.DataFrame(self.query, schema={'Query ID': pl.Utf8, 'Query Sequence': pl.Utf8}, orient='row')
@@ -643,9 +655,10 @@ class Matcher:
     print(f'Saved to {output_matches(df, self.output_format, self.output_name)}')
 
   def _best_match_mode(self):
-    """The kind of search, for the Queries line, when it is best match with its ceilings."""
+    """The kind of search, for the Queries line, when it is best match with its ceilings.
+    Epitopes take mismatches only, so a run of nothing else never mentions indels."""
     mismatches, indels = self.mismatch_cap, best_match_indel_ceiling(self.indel_cap)
-    if not indels:
+    if not indels or not self.query:
       if mismatches == 0:
         return 'best match (exact only)'
       return 'best match (fewest mismatches' + (f', up to {mismatches:,})' if mismatches is not None else ')')

@@ -279,3 +279,26 @@ def test_a_fasta_header_in_a_txt_query_is_a_miss_with_a_warning(tmp_path, capsys
   assert df['Query Sequence'].to_list() == ['>P1', 'MKTAYIAKQ']
   assert df['Matched Sequence'].to_list() == [None, 'MKTAYIAKQ']
   assert "contains '>'" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('kwargs, level', [({}, 'Mismatches'), ({'max_indels': 1}, 'Indels')])
+def test_counts_never_count_an_epitope_even_one_with_a_bad_position(tmp_path, capsys, kwargs, level):
+  df = search(proteome(tmp_path), tmp_path, ['M1, T3', 'M0, T3', 'MKTAYIAKQ'], counts_only=True, **kwargs)
+  assert df.select('Query Sequence', level, 'Count').rows() == [('MKTAYIAKQ', 0, 1)]
+  out = capsys.readouterr().out
+  assert 'are counted as 0, except epitopes, which are not counted' in out
+  assert '1 of 1 queries matched' in out
+
+
+def test_a_counts_zero_row_for_an_unsearchable_query_keeps_its_place(tmp_path):
+  df = search(proteome(tmp_path), tmp_path, ['MKTAYIAKQ', 'AB CD', 'WWDDWWDD', 'CCCCCCCC'], counts_only=True)
+  assert df.select('Query ID', 'Count').rows() == [('1', 1), ('2', 0), ('3', 2), ('4', 0)]
+
+
+@pytest.mark.parametrize('kwargs, mode', [
+  ({}, 'best match (fewest mismatches)'),
+  ({'max_mismatches': 2}, 'best match (fewest mismatches, up to 2)'),
+])
+def test_an_epitope_only_best_match_never_mentions_indels(tmp_path, capsys, kwargs, mode):
+  search(proteome(tmp_path), tmp_path, ['M1, T3'], best_match=True, **kwargs)
+  assert f'Queries:  1 discontinuous epitope, {mode}\n' in capsys.readouterr().out

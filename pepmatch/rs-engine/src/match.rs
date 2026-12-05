@@ -649,6 +649,7 @@ pub(crate) fn run_discontinuous_rows(pepidx_path: &str, picks: Vec<(String, Vec<
         .iter()
         .map(|(query_id, residues, pn)| {
             let (base, len) = protein_span(&index, *pn as usize);
+            // Never None: each pick is a protein run_discontinuous_fewest found holding the epitope.
             let mismatches = epitope_mismatches(seq, base, len, residues, usize::MAX).expect("a picked protein holds the epitope");
             epitope_record(query_id, &epitope_text(residues), residues, seq, base, *pn as usize, mismatches)
         })
