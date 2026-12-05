@@ -1,11 +1,12 @@
 import os
 import re
 import tempfile
+import time
 from collections import Counter
 import polars as pl
 from pathlib import Path
 from Bio import SeqIO
-from .preprocessor import SEARCH_KS, ready_index
+from .preprocessor import SEARCH_KS, elapsed, prepare_indexes, ready_index
 from ._rs import (rs_preprocess, rs_match, rs_discontinuous, rs_metadata, rs_match_counts, rs_indel_match,
                   rs_short_lengths, rs_short_target_match)
 
@@ -23,8 +24,9 @@ MIN_TARGET_LEN = 2
 # chance match: on the human proteome every such hit came from a 2-7 residue entry.
 SHORT_TARGET_CHANCE_RESIDUES = 5
 
-def output_matches(df: pl.DataFrame, output_format: str, output_name: str) -> None:
-  """Write the results to disk in `output_format`, appending the extension if absent."""
+def output_matches(df: pl.DataFrame, output_format: str, output_name: str) -> str:
+  """Write the results to disk in `output_format`, appending the extension if absent, and
+  return the path written."""
   path = output_name.__str__()
   if not path.lower().endswith(f".{output_format}"):
     path += f".{output_format}"
@@ -36,6 +38,7 @@ def output_matches(df: pl.DataFrame, output_format: str, output_name: str) -> No
     df.write_excel(path)
   elif output_format == 'json':
     df.write_json(path)
+  return path
 
 
 def _return_dataframe(df: pl.DataFrame, output_format: str):
@@ -163,6 +166,11 @@ def format_indel_positions(query, matched, offset=0):
     else f'{kind}: {residues}[{low + offset},{high + offset}]'
     for kind, residues, low, high in edits
   )
+
+
+def _count(n, singular, plural=None):
+  """'1 peptide', '2 peptides', '0 mismatches'."""
+  return f'{n:,} {singular if n == 1 else plural or singular + "s"}'
 
 
 def k_for(length, edits):
@@ -401,9 +409,11 @@ class Matcher:
     """Run the search, returning a DataFrame or writing the results to `output_name`."""
     linear_df = pl.DataFrame()
     discontinuous_df = pl.DataFrame()
+    self._announce()
+    start = time.perf_counter()
 
     if self.counts_only:
-      return self._finish(self._count())
+      return self._finish(self._report(self._count(), start))
 
     if self.query:
       linear_df = self.best_match_search() if self.best_match else self._search()
@@ -423,13 +433,57 @@ class Matcher:
 
     dfs = [d for d in [linear_df, discontinuous_df] if d.height > 0]
     df = pl.concat(dfs, how="vertical_relaxed") if dfs else linear_df
-    return self._finish(df)
+    return self._finish(self._report(df, start))
+
+  def _announce(self):
+    """Say what this search is about to do: the queries and the kind of search, then the
+    proteome and its indexes, building any that are missing (prepare_indexes). With no k
+    option, this is how a terminal user sees what is going on before the search runs."""
+    parts = []
+    if self.query:
+      lengths = [len(seq) for _, seq in self.query]
+      span = f'{min(lengths)}-{max(lengths)}' if min(lengths) != max(lengths) else f'{min(lengths)}'
+      parts.append(f'{_count(len(self.query), "peptide")} ({span} aa)')
+    if self.discontinuous_epitopes:
+      parts.append(_count(len(self.discontinuous_epitopes), 'discontinuous epitope'))
+    if self.unsearchable:
+      parts.append(f'{len(self.unsearchable)} set aside')
+    if self.best_match:
+      mode = 'best match (fewest mismatches)'
+    elif self.counts_only:
+      mode = f'counts up to {_count(self.max_mismatches, "mismatch", "mismatches")}'
+    elif self.max_indels:
+      mode = f'up to {_count(self.max_indels, "indel")}'
+    elif self.max_mismatches:
+      mode = f'up to {_count(self.max_mismatches, "mismatch", "mismatches")}'
+    else:
+      mode = 'exact'
+    if self.short_targets:
+      mode += ', plus short targets'
+    print(f'Queries:  {", ".join(parts + [mode])}')
+    paths = {k: self._pepidx_path(k) for k in self.index_ks()}
+    self._ready_indexes.update(prepare_indexes(self.proteome_file, paths, self.proteome_name))
+
+  def _report(self, df, start):
+    """Say how long the search took and what it found, and pass `df` on."""
+    total = len(self.query) + len(self.discontinuous_epitopes) + len(self.unsearchable)
+    if self.counts_only:
+      found = df.filter(pl.col('Count') > 0)
+      matched = found.select('Query ID', 'Query Sequence').unique().height
+      print(f'Count done in {elapsed(start)}: {matched:,} of {total:,} queries matched, '
+            f'{int(found["Count"].sum() or 0):,} hits')
+    else:
+      found = df.filter(pl.col('Matched Sequence').is_not_null()) if df.height else df
+      matched = found.select('Query ID', 'Query Sequence').unique().height if found.height else 0
+      print(f'Search done in {elapsed(start)}: {matched:,} of {total:,} queries matched, '
+            f'{found.height:,} hits')
+    return df
 
   def _finish(self, df):
     """Return the results as a DataFrame or write them to `output_name`."""
     if self.output_format in DATAFRAME_OUTPUT_FORMATS:
       return _return_dataframe(df, self.output_format)
-    output_matches(df, self.output_format, self.output_name)
+    print(f'Saved to {output_matches(df, self.output_format, self.output_name)}')
 
   def _slots(self, queries, edits, action='Searching'):
     """The indexes `queries` are searched against, one per k, and for each query the position

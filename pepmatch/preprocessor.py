@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import struct
+import time
 from pathlib import Path
 from ._rs import rs_preprocess
 
@@ -156,6 +157,60 @@ def ready_index(fasta, path, k):
   return path
 
 
+def elapsed(start):
+  """Time since `start` (a time.perf_counter() reading), for the progress lines."""
+  seconds = time.perf_counter() - start
+  if seconds < 90:
+    return f'{seconds:.1f} s'
+  return f'{int(seconds // 60)} min {seconds % 60:.0f} s'
+
+
+def index_state(fasta, path, k):
+  """'ready' if `path` holds a complete k-mer index of `fasta`'s current content (see
+  built_from; an index whose FASTA is gone is used as it is), 'missing' if there is no index,
+  'changed' if the FASTA changed since it was built. A damaged index raises (check_index)."""
+  if not os.path.isfile(path):
+    return 'missing'
+  check_index(path, k)
+  if not os.path.isfile(fasta) or built_from(path, fasta):
+    return 'ready'
+  return 'changed'
+
+
+def prepare_indexes(fasta, paths, name):
+  """Make every index in `paths` ({k: path}) ready to search, saying what is being done: the
+  proteome, which indexes are needed, which were found and which have to be built, and how
+  long each build took. With no k option, this is how a user sees what a search costs."""
+  ks = sorted(paths)
+  states = {k: index_state(fasta, paths[k], k) for k in ks}
+  found = [k for k in ks if states[k] == 'ready']
+  todo = [k for k in ks if states[k] != 'ready']
+
+  # A ready index already holds the counts; reading the FASTA is only needed without one.
+  if found:
+    counts = _index_counts(paths[found[0]])
+  else:
+    counts = _fasta_counts(fasta) if os.path.isfile(fasta) else None   # a missing FASTA fails at the build
+  print(f'Proteome: {name} ({fasta})' + (f', {counts[0]:,} proteins, {counts[1]:,} residues' if counts else ''))
+  if not ks:
+    print('Indexes:  none needed')
+    return paths
+  line = f'Indexes:  need k={",".join(map(str, ks))}; '
+  line += 'found all' if not todo else f'found {"k=" + ",".join(map(str, found)) if found else "none"}'
+  if todo:
+    line += f'; building k={",".join(map(str, todo))}'
+  print(line)
+
+  for i, k in enumerate(todo, 1):
+    what = f'{fasta} changed since it was built, rebuilding' if states[k] == 'changed' else 'building'
+    print(f'  k={k} ({i} of {len(todo)}): {what}...', end='', flush=True)
+    start = time.perf_counter()
+    build_index(fasta, k, paths[k])
+    check_index(paths[k], k)
+    print(f' done in {elapsed(start)}', flush=True)
+  return paths
+
+
 class Preprocessor:
   """Preprocesses a proteome FASTA file into a .pepidx binary index
   optimized for fast peptide searching. The index stores k-mer positions,
@@ -190,7 +245,8 @@ class Preprocessor:
     With `k`, build that one index instead, as <proteome_name>_<k>mers.pepidx, replacing
     any index already there."""
     if k is None:
-      paths = [ready_index(self.proteome_file, self.index_path(k), k) for k in SEARCH_KS]
+      paths = list(prepare_indexes(self.proteome_file, {k: self.index_path(k) for k in SEARCH_KS},
+                                   self.proteome_name).values())
       size = sum(os.path.getsize(path) for path in paths)
       size = f'{size / 1e9:.1f} GB' if size >= 1e9 else f'{size / 1e6:.1f} MB'
       print(f"{self.proteome_name} indexes ready in {self.preprocessed_files_path}: "

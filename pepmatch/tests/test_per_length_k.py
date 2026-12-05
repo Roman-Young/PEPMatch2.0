@@ -276,11 +276,15 @@ def test_mismatch_rows_follow_the_full_seeding_not_the_seeds_looked_up(tmp_path,
 
 def test_best_match_checks_each_index_once(tmp_path, monkeypatch):
   import pepmatch.matcher as matcher_module
+  import pepmatch.preprocessor as preprocessor_module
   proteins, queries = corpus(7)
   fasta = write_proteome(tmp_path, proteins)
   calls = []
-  real = matcher_module.ready_index
-  monkeypatch.setattr(matcher_module, 'ready_index', lambda fasta, path, k: calls.append(k) or real(fasta, path, k))
+  # Every index is checked up front (prepare_indexes); ready_index is the fallback for one
+  # that was not.
+  real_state, real_ready = preprocessor_module.index_state, matcher_module.ready_index
+  monkeypatch.setattr(preprocessor_module, 'index_state', lambda fasta, path, k: calls.append(k) or real_state(fasta, path, k))
+  monkeypatch.setattr(matcher_module, 'ready_index', lambda fasta, path, k: calls.append(k) or real_ready(fasta, path, k))
   search(fasta, tmp_path, queries, best_match=True)
   assert sorted(calls) == sorted(set(calls)) and len(calls) > 1
 
