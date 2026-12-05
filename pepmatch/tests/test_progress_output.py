@@ -194,3 +194,10 @@ def test_a_second_match_on_the_same_matcher_reports_its_own_time(fasta, tmp_path
   matcher.match()   # nothing left to build: its search time must not subtract the first run's builds
   times = [float(t) for t in re.findall(r'\nSearch done in (-?[\d.]+) s', capsys.readouterr().out)]
   assert len(times) == 2 and min(times) >= 0
+
+
+def test_a_one_protein_proteome_says_protein(tmp_path, capsys):
+  path = tmp_path / 'one.fasta'
+  path.write_text(f'>sp|P1|P1 A OS=Test OX=1 GN=A PE=1 SV=1\n{ALPHA}\n')
+  search(path, tmp_path, ['MKTAYIAK'])
+  assert f'Proteome: one ({path}), 1 protein, {len(ALPHA)} residues\n' in capsys.readouterr().out

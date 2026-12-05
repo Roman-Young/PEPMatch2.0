@@ -203,7 +203,7 @@ def prepare_indexes(fasta, paths, name, need='need'):
     counts = _index_counts(paths[found[0]])
   else:
     counts = _fasta_counts(fasta) if todo else None
-  print(f'Proteome: {name} ({fasta})' + (f', {counts[0]:,} proteins, {counts[1]:,} residues' if counts else ''))
+  print(f'Proteome: {name} ({fasta})' + (f', {counts[0]:,} protein{"s" * (counts[0] != 1)}, {counts[1]:,} residues' if counts else ''))
   if not ks:
     print('Indexes:  none needed')
     return paths

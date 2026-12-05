@@ -149,7 +149,7 @@ def test_best_match_of_mixed_lengths_finds_each_peptides_fewest_mismatches(tmp_p
   fasta = write_proteome(tmp_path, proteins)
   df = search(fasta, tmp_path, queries, best_match=True)
   assert df['Query Sequence'].to_list() == queries     # one row each, in the order given
-  for query, found in zip(queries, df['Mismatches']):
+  for query, found in zip(queries, df['Mutations']):
     fewest = min(
       sum(a != b for a, b in zip(query, protein[i:i + len(query)]))
       for protein in proteins for i in range(len(protein) - len(query) + 1)

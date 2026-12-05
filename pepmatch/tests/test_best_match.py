@@ -21,7 +21,7 @@ def test_best_match(proteome_path, query_path):
 
   assert df.height == 5
   assert df.filter(pl.col("Matched Sequence").is_not_null()).height >= 3
-  assert df.filter(pl.col("Mismatches").is_not_null()).select("Mismatches").to_series().min() >= 0
+  assert df.filter(pl.col("Mutations").is_not_null()).select("Mutations").to_series().min() >= 0
 
 
 # ---------------------------------------------------------------------------
@@ -84,7 +84,7 @@ def test_best_match_one_row_per_query_across_the_whole_ladder(tmp_path):
 
   # each reported mismatch count is the brute-force optimum for that peptide
   for row in df.filter(pl.col('Matched Sequence').is_not_null()).iter_rows(named=True):
-    assert row['Mismatches'] == min_hamming(LADDER_PROTEIN, row['Query Sequence'])
+    assert row['Mutations'] == min_hamming(LADDER_PROTEIN, row['Query Sequence'])
 
 
 def test_best_match_warns_once_when_a_peptide_is_searched_past_the_guarantee(tmp_path, capsys):
@@ -94,7 +94,7 @@ def test_best_match_warns_once_when_a_peptide_is_searched_past_the_guarantee(tmp
   out = capsys.readouterr().out
   assert out.count('within the recall guarantee') == 1
   assert 'Warning: 1 peptide(s)' in out
-  assert df.filter(pl.col('Query Sequence') == 'ADWWWWIKWW')['Mismatches'].to_list() == [6]
+  assert df.filter(pl.col('Query Sequence') == 'ADWWWWIKWW')['Mutations'].to_list() == [6]
 
 
 def test_best_match_does_not_warn_when_every_match_is_within_the_guarantee(tmp_path, capsys):
@@ -112,17 +112,17 @@ def test_best_match_unmatchable_peptide_kept_as_null_miss_row(tmp_path):
   miss = df.filter(pl.col('Query Sequence') == 'WWWWWWWWWW')
   assert miss.height == 1
   row = miss.row(0, named=True)
-  for column in ('Matched Sequence', 'Protein ID', 'Mismatches', 'Index start', 'Index end'):
+  for column in ('Matched Sequence', 'Protein ID', 'Mutations', 'Index start', 'Index end'):
     assert row[column] is None, column
-  assert row['Mutated Positions'] == '[]'
+  assert row['Mutated Positions'] is None and row['Mutation Type'] == 'no match'
   # and the matchable peptide beside it is unaffected
-  assert df.filter(pl.col('Query Sequence') == 'NALVEATRFC').row(0, named=True)['Mismatches'] == 0
+  assert df.filter(pl.col('Query Sequence') == 'NALVEATRFC').row(0, named=True)['Mutations'] == 0
 
 
 def test_best_match_prefers_the_exact_occurrence_over_a_mismatched_one(tmp_path):
   # NALVEATRFC sits exactly in P22222 and 1-off in P11111. Both are reachable, so
   # the surviving row must be the exact one -- and it must name the protein that
-  # actually holds it, not merely report Mismatches == 0.
+  # actually holds it, not merely report Mutations == 0.
   fasta = (
     header('P11111', 'Alpha protein', gene='AAA') + '\nDDDDDNALVEATRFDDDDDD\n' +
     header('P22222', 'Beta protein', gene='BBB') + '\nEEEEENALVEATRFCEEEEE\n'
@@ -131,7 +131,7 @@ def test_best_match_prefers_the_exact_occurrence_over_a_mismatched_one(tmp_path)
 
   assert df.height == 1
   row = df.row(0, named=True)
-  assert row['Mismatches'] == 0
+  assert row['Mutations'] == 0
   assert row['Matched Sequence'] == 'NALVEATRFC'
   assert row['Protein ID'] == 'P22222.1'
   assert row['Mutated Positions'] == '[]'
@@ -149,7 +149,7 @@ def test_best_match_reports_the_minimum_achievable_mismatch_count(tmp_path):
   assert min_hamming(protein, query) == 1          # oracle sanity: 1 really is best
   assert df.height == 1
   row = df.row(0, named=True)
-  assert row['Mismatches'] == 1
+  assert row['Mutations'] == 1
   assert row['Matched Sequence'] == 'NALVEATRFC'
   assert row['Mutated Positions'] == '[10]'
   assert protein[row['Index start'] - 1:row['Index end']] == row['Matched Sequence']
@@ -216,7 +216,7 @@ def test_tie_break_fewest_mismatches_wins(tmp_path):
 
   assert df.height == 1
   row = df.row(0, named=True)
-  assert row['Mismatches'] == 3
+  assert row['Mutations'] == 3
   assert row['Protein ID'] == 'Q22222.1'
 
 
@@ -288,7 +288,7 @@ def test_tie_break_keeps_one_row_when_every_dimension_ties(tmp_path):
   )
   df = run_best_match(tmp_path, fasta, [PEPTIDE])
   assert df.height == 1
-  assert df.row(0, named=True)['Mismatches'] == 0
+  assert df.row(0, named=True)['Mutations'] == 0
 
 
 # ---------------------------------------------------------------------------

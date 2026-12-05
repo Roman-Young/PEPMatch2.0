@@ -189,28 +189,81 @@ def k_for(length, edits):
 BEST_MATCH_STEP = 3
 
 
-def best_match_budgets(length):
+def best_match_budgets(length, cap=None):
   """The mismatch budgets best match tries for a peptide of `length`, in order. While the
   recall guarantee holds, a round goes as far as its k guarantees, but adds at most
   BEST_MATCH_STEP levels: a 15-mer's three 5-mers guarantee 2 mismatches and are searched
   once at 2, while a 40-mer's eight guarantee 7 and are searched at 2, 5 and 7. Every
   budget is one its k guarantees, so the first round with a hit holds the closest match.
-  Past the guarantee, one more mismatch at a time."""
+  Past the guarantee, one more mismatch at a time. A ceiling `cap` (-m with best match)
+  ends the list there: the budgets below it, then the cap itself, so 0 is exact only."""
   budgets = []
   m = 0
   while length >= 2 * (m + 1):
     m = min(length // k_for(length, m) - 1, m + BEST_MATCH_STEP - 1)
     budgets.append(m)
     m += 1
-  return budgets + list(range(m, length + 1))
+  budgets += range(m, length + 1)
+  if cap is None or cap >= budgets[-1]:
+    return budgets
+  return [b for b in budgets if b < cap] + [cap]
 
 
-def index_ks(lengths, edits=0, best_match=False):
+def index_ks(lengths, edits=0, best_match=False, cap=None):
   """Every k a search of peptides of these `lengths` reads an index for: one per distinct
-  k_for at `edits` mismatches or indels, or every k best match can step through."""
+  k_for at `edits` mismatches or indels, or every k best match can step through up to its
+  ceiling `cap`."""
   if best_match:
-    return sorted({k_for(length, m) for length in lengths for m in best_match_budgets(length)})
+    return sorted({k_for(length, m) for length in lengths for m in best_match_budgets(length, cap)})
   return sorted({k_for(length, edits) for length in lengths})
+
+
+def pick_best_rows(df, edit_col):
+  """One row per Query ID, the best: fewest edits (`edit_col`), then gene priority, canonical
+  (unhyphenated) Protein ID, SwissProt reviewed, protein existence level and non-fragment,
+  then the first row. One stable sort and a scan for each Query ID's first row, in place of a
+  filter per criterion; missing metadata sorts last, so it loses a tie but never drops a
+  query. Rows come out ordered by Query ID."""
+  keys = [
+    pl.col('Query ID'),
+    pl.col(edit_col),
+    pl.col('Gene Priority'),
+    ~pl.col('Protein ID').str.contains('-', literal=True),
+    pl.col('SwissProt Reviewed'),
+    pl.col('Protein Existence Level'),
+    ~pl.col('Protein Name').str.contains('Fragment', literal=True),
+  ]
+  df = df.sort(keys, descending=[False, False, True, True, True, False, True],
+               nulls_last=True, maintain_order=True)
+  return df.filter(pl.col('Query ID').ne_missing(pl.col('Query ID').shift(1)))
+
+
+# Best match reports its edits as Mutations / Mutation Type / Mutated Positions: it is the one
+# search that can mix kinds of edit, so the count and its kind are separate columns.
+BEST_MATCH_COLUMNS = [
+  'Query ID', 'Query Sequence', 'Matched Sequence', 'Protein ID', 'Protein Name', 'Species',
+  'Taxon ID', 'Gene', 'Mutations', 'Mutation Type', 'Mutated Positions', 'Index start', 'Index end',
+  'Protein Existence Level', 'Gene Priority', 'SwissProt Reviewed',
+]
+
+
+def best_match_layout(df):
+  """A mismatch results frame in the best-match columns: Mismatches becomes Mutations, and
+  Mutation Type says exact, mismatch, or no match, where the edit cells are empty."""
+  missed = pl.col('Matched Sequence').is_null()
+  return df.rename({'Mismatches': 'Mutations'}).with_columns(
+    pl.when(~missed).then(pl.col('Mutations')).alias('Mutations'),
+    pl.when(missed).then(pl.lit('no match'))
+      .when(pl.col('Mutations') == 0).then(pl.lit('exact'))
+      .otherwise(pl.lit('mismatch')).alias('Mutation Type'),
+    pl.when(~missed).then(pl.col('Mutated Positions')).alias('Mutated Positions'),
+  ).select(BEST_MATCH_COLUMNS)
+
+
+def _some_ids(ids, limit=10):
+  """'a, b, c', or the first `limit` then '... and N more'."""
+  more = f' ... and {len(ids) - limit:,} more' if len(ids) > limit else ''
+  return ', '.join(ids[:limit]) + more
 
 
 def whole_budget(name, value):
@@ -424,7 +477,7 @@ class Matcher:
   def index_ks(self):
     """Every k this search reads an index for (discontinuous epitopes use the 2-mer index)."""
     lengths = {len(seq) for _, seq in self.query}
-    ks = set(index_ks(lengths, max(self.max_mismatches, self.max_indels), self.best_match))
+    ks = set(index_ks(lengths, max(self.max_mismatches, self.max_indels), self.best_match, self.mismatch_cap))
     return sorted(ks | {2} if self.discontinuous_epitopes and not self.counts_only else ks)
 
   def _first_ks(self):
@@ -433,7 +486,8 @@ class Matcher:
     since most peptides match before they reach the smaller ks."""
     if not self.best_match:
       return self.index_ks()
-    ks = {k_for(length, best_match_budgets(length)[0]) for length in {len(seq) for _, seq in self.query}}
+    lengths = {len(seq) for _, seq in self.query}
+    ks = {k_for(length, best_match_budgets(length, self.mismatch_cap)[0]) for length in lengths}
     return sorted(ks | {2} if self.discontinuous_epitopes else ks)
 
   def match(self):
@@ -465,6 +519,8 @@ class Matcher:
 
     dfs = [d for d in [linear_df, discontinuous_df] if d.height > 0]
     df = pl.concat(dfs, how="vertical_relaxed") if dfs else linear_df
+    if self.best_match and 'Mismatches' in df.columns:   # epitope and set-aside rows too
+      df = best_match_layout(df)
     return self._finish(self._report(df, start))
 
   def _announce(self):
@@ -481,7 +537,11 @@ class Matcher:
       parts.append(epitopes + (' (not counted)' if self.counts_only else ''))
     if self.unsearchable:
       parts.append(f'{len(self.unsearchable):,} set aside')
-    if self.best_match:
+    if self.best_match and self.mismatch_cap == 0:
+      mode = 'best match (exact only)'
+    elif self.best_match and self.mismatch_cap is not None:
+      mode = f'best match (fewest mismatches, up to {self.mismatch_cap:,})'
+    elif self.best_match:
       mode = 'best match (fewest mismatches)'
     elif self.counts_only:
       mode = f'counts up to {_count(self.max_mismatches, "mismatch", "mismatches")}'
@@ -551,11 +611,6 @@ class Matcher:
     search = rs_indel_match if is_indels else rs_match
     cols, row_slots = search(paths, queries, edits, slots)
     return self._to_dataframe(cols, paths, is_indels, row_slots)
-
-  def _with_query_ids(self, df):
-    """`df` with the positional Query IDs replaced by the real ones."""
-    ids = {str(i): qid for i, (qid, _) in enumerate(self.query)}
-    return df.with_columns(pl.col('Query ID').replace_strict(ids, return_dtype=pl.Utf8))
 
   def _search(self):
     """Mismatch or indel search of every linear query, each at its own k.
@@ -764,103 +819,75 @@ class Matcher:
 
   def _positional_query(self):
     """The query with each peptide's position as its ID. Searches run on positions, since
-    FASTA IDs need not be unique, and _with_query_ids puts the real IDs back."""
+    FASTA IDs need not be unique; best_match_search puts the real IDs back."""
     return [(str(i), seq) for i, (_, seq) in enumerate(self.query)]
 
   def best_match_search(self):
     """Closest match per peptide: each is searched with a growing mismatch budget (see
-    best_match_budgets), at the k that budget allows, until it has a hit. A round searches
-    every peptide still unmatched, so peptides of one length and budget share a search."""
-    remaining = self._positional_query()
-    budgets = {qid: best_match_budgets(len(seq)) for qid, seq in remaining}
-    frames = []
-    past_guarantee = set()
+    best_match_budgets), at the k that budget allows, until it has a hit or its budgets, up to
+    the ceiling -m when one is given, run out. Budgets depend only on length, so the rounds
+    work length by length, and a round searches every unmatched peptide with one engine call
+    per budget. Returns one row per peptide, in query order, with the real Query IDs."""
+    cap = self.mismatch_cap
+    by_length = {}
+    for qid, seq in self._positional_query():
+      by_length.setdefault(len(seq), []).append((qid, seq))
+    budgets = {length: best_match_budgets(length, cap) for length in by_length}
+    hit_frames, exhausted = [], []
+    past_guarantee, past_lengths = 0, set()
     round_number = 0
-    while remaining:
-      by_budget, exhausted = {}, []
-      for qid, seq in remaining:
-        if round_number < len(budgets[qid]):
-          budget = budgets[qid][round_number]
-          by_budget.setdefault(budget, []).append((qid, seq))
-          if budget > len(seq) // 2 - 1:
-            past_guarantee.add(qid)
-        else:
-          exhausted.append((qid, seq))
+    while by_length:
+      by_budget = {}
+      for length, peptides in by_length.items():
+        budget = budgets[length][round_number]
+        by_budget.setdefault(budget, []).extend(peptides)
+        if budget > length // 2 - 1 and length not in past_lengths:   # later rounds hold a subset
+          past_lengths.add(length)
+          past_guarantee += len(peptides)
       matched = set()
       for max_mm, peptides in sorted(by_budget.items()):
         hits = self._search_peptides(peptides, max_mm).filter(pl.col('Matched Sequence').is_not_null())
-        frames.append(hits)
-        matched.update(hits['Query ID'])
-      if exhausted:   # no budget left: reported as misses
-        frames.append(self._miss_rows(exhausted))
-      remaining = [(qid, seq) for qid, seq in remaining if qid not in matched and round_number < len(budgets[qid])]
-      print(f"  -> round {round_number + 1}: {len(remaining)} remaining")
+        hit_frames.append(hits)
+        matched.update(hits['Query ID'].unique().to_list())
+      for length in list(by_length):
+        left = [p for p in by_length[length] if p[0] not in matched]
+        if left and round_number + 1 == len(budgets[length]):   # its last budget: no match
+          exhausted += left
+          left = []
+        if left:
+          by_length[length] = left
+        else:
+          del by_length[length]
+      remaining = sum(len(peptides) for peptides in by_length.values())
+      print(f"  -> round {round_number + 1}: {remaining} remaining")
       round_number += 1
     if past_guarantee:
       # A peptide of length L has L // 2 disjoint 2-mers, so up to L // 2 - 1 mismatches one
       # of them is sure to match exactly. Past that a seed may hold a mismatch every time.
-      print(f"Warning: {len(past_guarantee)} peptide(s) had no match within the recall guarantee "
+      print(f"Warning: {past_guarantee} peptide(s) had no match within the recall guarantee "
             f"(L // 2 - 1 mismatches for a peptide of length L) and were searched past it; for "
             f"them a closer match than the one reported, or any match at all, may have been missed.")
-    best = self._best_match_filter(pl.concat(frames, how='vertical_relaxed'))
-    return self._with_query_ids(best.sort(pl.col('Query ID').cast(pl.Int64)))
 
-  def _best_match_filter(self, df):
-    """Keep one row per query, breaking ties in order: fewest mismatches, gene priority,
-    canonical (unhyphenated) Protein ID, SwissProt reviewed, protein existence level,
-    non-fragment. Unmatched rows pass through untouched."""
-    matched_df = df.filter(pl.col("Matched Sequence").is_not_null())
-    unmatched_df = df.filter(pl.col("Matched Sequence").is_null())
+    position = pl.col('Query ID').cast(pl.Int64)
+    best = pick_best_rows(pl.concat(hit_frames, how='vertical_relaxed').with_columns(position), 'Mismatches')
+    if exhausted:
+      exhausted.sort(key=lambda p: int(p[0]))
+      self._say_no_match([self.query[int(qid)][0] for qid, _ in exhausted])
+      misses = self._miss_rows(exhausted).with_columns(position)
+      best = pl.concat([best, misses], how='vertical_relaxed').sort('Query ID')
+    real_ids = pl.Series([qid for qid, _ in self.query], dtype=pl.Utf8)
+    return best.with_columns(real_ids.gather(best['Query ID']).alias('Query ID'))
 
-    if matched_df.height > 0:
-      matched_df = matched_df.with_columns(
-        pl.col("Mismatches").min().over("Query ID").alias("_min_mm")
-      ).filter(
-        pl.col("Mismatches") == pl.col("_min_mm")
-      ).drop("_min_mm")
-
-      matched_df = matched_df.with_columns(
-        pl.col("Gene Priority").max().over("Query ID").alias("_max_gp")
-      ).filter(
-        pl.col("Gene Priority") == pl.col("_max_gp")
-      ).drop("_max_gp")
-
-      matched_df = (
-        matched_df.with_columns(
-          (~pl.col("Protein ID").str.contains("-")).cast(pl.Int8).alias("_is_canonical")
-        ).with_columns(
-          pl.col("_is_canonical").max().over("Query ID").alias("_max_canonical")
-        ).filter(
-          pl.col("_is_canonical") == pl.col("_max_canonical")
-        ).drop(["_is_canonical", "_max_canonical"])
-      )
-
-      matched_df = matched_df.with_columns(
-        pl.col("SwissProt Reviewed").cast(pl.Int8).max().over("Query ID").alias("_max_reviewed")
-      ).filter(
-        pl.col("SwissProt Reviewed").cast(pl.Int8) == pl.col("_max_reviewed")
-      ).drop("_max_reviewed")
-
-      matched_df = matched_df.with_columns(
-        pl.col("Protein Existence Level").min().over("Query ID").alias("_min_pe")
-      ).filter(
-        pl.col("Protein Existence Level") == pl.col("_min_pe")
-      ).drop("_min_pe")
-
-      matched_df = (
-        matched_df.with_columns(
-          (~pl.col("Protein Name").str.contains("Fragment")).alias("_not_fragment")
-        ).with_columns(
-          pl.col("_not_fragment").any().over("Query ID").alias("_has_non_fragment")
-        ).filter(
-          (pl.col("_not_fragment") & pl.col("_has_non_fragment")) |
-          (~pl.col("_has_non_fragment"))
-        ).drop(["_not_fragment", "_has_non_fragment"])
-      )
-
-      matched_df = matched_df.unique(subset=["Query ID"], keep="first")
-
-    return pl.concat([matched_df, unmatched_df], how="vertical_relaxed")
+  def _say_no_match(self, ids):
+    """Name the peptides best match found no match for within its ceiling, by their IDs."""
+    cap = self.mismatch_cap
+    if cap is None:
+      within = 'no match at any number of mismatches'
+    elif cap == 0:
+      within = 'no exact match'
+    else:
+      within = f'no match within {_count(cap, "mismatch", "mismatches")}'
+    print(f'{_count(len(ids), "query", "queries")} had {within}: {_some_ids(ids)}')
 
   def _metadata_table(self, pepidx_path: str, protein_nums=None) -> pl.DataFrame:
     """Metadata for `protein_nums` (every protein when None), read from `pepidx_path`, the
