@@ -1,3 +1,4 @@
+import operator
 import os
 import re
 import tempfile
@@ -212,9 +213,22 @@ def index_ks(lengths, edits=0, best_match=False):
   return sorted({k_for(length, edits) for length in lengths})
 
 
+def whole_budget(name, value):
+  """`value` as a plain int, or None when the budget was not passed. A float or a string is
+  refused here, up front: the engine takes ints, and best match computes with the ceilings."""
+  if value is None:
+    return None
+  try:
+    return operator.index(value)
+  except TypeError:
+    raise TypeError(f'{name} must be a whole number, not {value!r}.') from None
+
+
 def check_search_options(max_mismatches=None, max_indels=None, best_match=False, counts_only=False):
   """Raise a ValueError for a combination of search options that is not supported. A budget
   of None was not passed, and counts as 0."""
+  max_mismatches = whole_budget('max_mismatches', max_mismatches)
+  max_indels = whole_budget('max_indels', max_indels)
   if any(budget is not None and budget < 0 for budget in (max_mismatches, max_indels)):
     raise ValueError('max_mismatches and max_indels must be >= 0.')
   max_mismatches, max_indels = max_mismatches or 0, max_indels or 0
@@ -250,6 +264,8 @@ class Matcher:
     short_targets=False,
   ):
 
+    max_mismatches = whole_budget('max_mismatches', max_mismatches)
+    max_indels = whole_budget('max_indels', max_indels)
     check_search_options(max_mismatches, max_indels, best_match, counts_only)
     if short_targets and best_match:
       raise ValueError('short_targets and best_match are not yet supported together.')

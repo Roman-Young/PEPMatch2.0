@@ -94,3 +94,24 @@ def test_the_benchmark_hook_leaves_best_match_uncapped(fasta, tmp_path):
   bench = Benchmarker('test', query, fasta, [9], -1, {})
   assert bench.matcher.best_match and bench.matcher.mismatch_cap is None
   assert Benchmarker('test', query, fasta, [9], 2, {}).matcher.mismatch_cap == 2
+
+
+@pytest.mark.parametrize('kwargs', [
+  {'max_mismatches': 2.0}, {'max_mismatches': 0.0}, {'max_indels': 1.0}, {'max_mismatches': '1'},
+  {'max_mismatches': 2.0, 'best_match': True},
+])
+def test_a_budget_must_be_a_whole_number(fasta, tmp_path, kwargs):
+  # Checked up front: best match will compute with the ceilings, and the engine takes ints.
+  with pytest.raises(TypeError, match='whole number'):
+    matcher(fasta, tmp_path, **kwargs)
+
+
+def test_integer_like_budgets_become_plain_ints(fasta, tmp_path):
+  np = pytest.importorskip('numpy')
+  m = matcher(fasta, tmp_path, max_mismatches=np.int64(2), best_match=True)
+  assert m.mismatch_cap == 2 and type(m.mismatch_cap) is int
+
+
+def test_indels_with_discontinuous_epitopes_still_raise(fasta, tmp_path):
+  with pytest.raises(ValueError, match='max_indels and discontinuous epitopes'):
+    Matcher(query=['N5, A10'], proteome_file=str(fasta), preprocessed_files_path=str(tmp_path), max_indels=1)
