@@ -257,7 +257,7 @@ def test_sequence_version_off(tmp_path):
   assert hits(df)[0][0] == 'T'
 
 
-def test_discontinuous_queries_get_null_query_span(tmp_path):
+def test_discontinuous_epitope_hits_read_forward_with_no_span(tmp_path):
   df = search(tmp_path, {'T': QUERY[2:12], 'L': 'GGGG' + QUERY + 'GGGG'}, query=[QUERY, 'K6, T7'])
   disc = df.filter(pl.col('Query Sequence') == 'K6, T7')
   assert disc.height >= 1
@@ -273,8 +273,8 @@ def test_file_output_carries_query_span(tmp_path, fmt):
           output_format=fmt, output_name=str(out)).match()
   path = Path(f'{out}.{fmt}')
   assert path.exists()
-  if fmt in ('csv', 'tsv'):
-    df = pl.read_csv(path, separator='\t' if fmt == 'tsv' else ',')
+  if fmt in ('csv', 'tsv', 'json'):   # no xlsx reader is installed
+    df = pl.read_json(path) if fmt == 'json' else pl.read_csv(path, separator='\t' if fmt == 'tsv' else ',')
     assert df.select('Direction', 'Query Span').row(0) == ('reverse', '3-12')
 
 
@@ -355,6 +355,11 @@ def test_every_normal_search_has_direction_and_query_span_after_index_end(tmp_pa
   assert df.schema['Direction'] == pl.Utf8 and df.schema['Query Span'] == pl.Utf8
   hit = df['Matched Sequence'].is_not_null()
   assert set(df.filter(hit)['Direction']) <= {'forward', 'reverse'}
+  rows = df.select('Query Sequence', 'Direction', 'Query Span').rows()
+  if QUERY in query:   # T lies inside it at 3-12
+    assert (QUERY, 'reverse', '3-12') in rows
+  if 'K6, T7' in query:   # L reads K6 T7
+    assert ('K6, T7', 'forward', None) in rows
   assert df.filter(~hit)['Direction'].is_null().all() and df.filter(~hit)['Query Span'].is_null().all()
   assert (df.filter(pl.col('Direction') == 'forward')['Query Span'].is_null()).all()
   assert df.filter(pl.col('Direction') == 'reverse')['Query Span'].is_not_null().all()
