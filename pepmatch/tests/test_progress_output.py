@@ -181,3 +181,16 @@ def test_search_time_leaves_out_indexes_built_between_best_match_rounds(fasta, t
 def test_a_count_with_nothing_countable_says_so(fasta, tmp_path, capsys):
   search(fasta, tmp_path, ['M5, K6, T7'], counts_only=True)
   assert re.search(r'\nCount done in [\d.]+ s: no linear peptides to count\n', capsys.readouterr().out)
+
+
+def test_a_second_match_on_the_same_matcher_reports_its_own_time(fasta, tmp_path, capsys, monkeypatch):
+  real_build = preprocessor_module.build_index
+  def slow_build(fasta, k, path):
+    time.sleep(0.3)
+    real_build(fasta, k, path)
+  monkeypatch.setattr(preprocessor_module, 'build_index', slow_build)
+  matcher = Matcher(query=['CCCCCCCCC'], proteome_file=str(fasta), preprocessed_files_path=str(tmp_path), best_match=True)
+  matcher.match()
+  matcher.match()   # nothing left to build: its search time must not subtract the first run's builds
+  times = [float(t) for t in re.findall(r'\nSearch done in (-?[\d.]+) s', capsys.readouterr().out)]
+  assert len(times) == 2 and min(times) >= 0

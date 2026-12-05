@@ -419,6 +419,7 @@ class Matcher:
     """Run the search, returning a DataFrame or writing the results to `output_name`."""
     linear_df = pl.DataFrame()
     discontinuous_df = pl.DataFrame()
+    self._build_seconds = 0.0   # this run's builds only, if match() is called again
     self._announce()
     start = time.perf_counter()
 
