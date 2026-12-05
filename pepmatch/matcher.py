@@ -403,6 +403,15 @@ class Matcher:
     """Every k this search reads an index for (discontinuous epitopes use the 2-mer index)."""
     lengths = {len(seq) for _, seq in self.query}
     ks = set(index_ks(lengths, max(self.max_mismatches, self.max_indels), self.best_match))
+    return sorted(ks | {2} if self.discontinuous_epitopes and not self.counts_only else ks)
+
+  def _first_ks(self):
+    """The ks to make ready before the search starts: all of index_ks, except that best match
+    asks only for its first round's, and builds a later round's when it gets there (_index),
+    since most peptides match before they reach the smaller ks."""
+    if not self.best_match:
+      return self.index_ks()
+    ks = {k_for(length, best_match_budgets(length)[0]) for length in {len(seq) for _, seq in self.query}}
     return sorted(ks | {2} if self.discontinuous_epitopes else ks)
 
   def match(self):
@@ -444,10 +453,11 @@ class Matcher:
       lengths = [len(seq) for _, seq in self.query]
       span = f'{min(lengths)}-{max(lengths)}' if min(lengths) != max(lengths) else f'{min(lengths)}'
       parts.append(f'{_count(len(self.query), "peptide")} ({span} aa)')
-    if self.discontinuous_epitopes:
-      parts.append(_count(len(self.discontinuous_epitopes), 'discontinuous epitope'))
+    if self.discontinuous_epitopes:   # counts are kept for linear peptides only
+      epitopes = _count(len(self.discontinuous_epitopes), 'discontinuous epitope')
+      parts.append(epitopes + (' (not counted)' if self.counts_only else ''))
     if self.unsearchable:
-      parts.append(f'{len(self.unsearchable)} set aside')
+      parts.append(f'{len(self.unsearchable):,} set aside')
     if self.best_match:
       mode = 'best match (fewest mismatches)'
     elif self.counts_only:
@@ -461,22 +471,28 @@ class Matcher:
     if self.short_targets:
       mode += ', plus short targets'
     print(f'Queries:  {", ".join(parts + [mode])}')
-    paths = {k: self._pepidx_path(k) for k in self.index_ks()}
-    self._ready_indexes.update(prepare_indexes(self.proteome_file, paths, self.proteome_name))
+    paths = {k: self._pepidx_path(k) for k in self._first_ks()}
+    need = 'round 1 needs' if self.best_match else 'need'
+    self._ready_indexes.update(prepare_indexes(self.proteome_file, paths, self.proteome_name, need))
 
   def _report(self, df, start):
-    """Say how long the search took and what it found, and pass `df` on."""
-    total = len(self.query) + len(self.discontinuous_epitopes) + len(self.unsearchable)
-    if self.counts_only:
-      found = df.filter(pl.col('Count') > 0)
-      matched = found.select('Query ID', 'Query Sequence').unique().height
+    """Say how long the search took and what it found, and pass `df` on. Queries are counted
+    by position, as the table lists them: two records with the same ID and sequence are two."""
+    if self.counts_only:   # epitopes are not counted, so they are not among the queries
+      total = len(self.query) + len(self.unsearchable)
+      key = [pl.col('Query ID').cast(pl.Utf8), pl.col('Query Sequence').cast(pl.Utf8)]
+      counted = df.filter(pl.col('Count') > 0).select(*key, 'Count')
+      queries = pl.DataFrame(self.query, schema={'Query ID': pl.Utf8, 'Query Sequence': pl.Utf8}, orient='row')
+      matched = queries.join(counted, on=['Query ID', 'Query Sequence'], how='semi').height
       print(f'Count done in {elapsed(start)}: {matched:,} of {total:,} queries matched, '
-            f'{int(found["Count"].sum() or 0):,} hits')
+            f'{int(counted["Count"].sum() or 0):,} hits')
     else:
-      found = df.filter(pl.col('Matched Sequence').is_not_null()) if df.height else df
-      matched = found.select('Query ID', 'Query Sequence').unique().height if found.height else 0
-      print(f'Search done in {elapsed(start)}: {matched:,} of {total:,} queries matched, '
-            f'{found.height:,} hits')
+      # Every query that found nothing has exactly one row with no Matched Sequence.
+      total = len(self.query) + len(self.discontinuous_epitopes) + len(self.unsearchable)
+      misses = df['Matched Sequence'].null_count() if df.height else 0
+      hits = df.height - misses
+      print(f'Search done in {elapsed(start)}: {total - misses:,} of {total:,} queries matched, '
+            f'{hits:,} hits')
     return df
 
   def _finish(self, df):

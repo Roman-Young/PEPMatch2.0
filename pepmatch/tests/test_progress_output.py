@@ -1,8 +1,11 @@
 import re
+import time
 
 import pytest
 
+import pepmatch.preprocessor as preprocessor_module
 from pepmatch import Matcher, Preprocessor
+from pepmatch.preprocessor import elapsed
 
 # With no k to choose, a terminal run says what it is doing: the queries and proteome it
 # read, which indexes the search needs and which it has to build, how long each build and the
@@ -109,3 +112,56 @@ def test_preprocessing_reports_the_proteome_and_each_build(fasta, tmp_path, caps
   assert 'Indexes:  need k=2,3,4,5; found k=4; building k=2,3,5\n' in out
   for i, k in enumerate([2, 3, 5], 1):
     assert re.search(rf'\n  k={k} \({i} of 3\): building\.\.\. done in [\d.]+ s\n', out)
+
+
+def test_best_match_builds_only_what_its_first_round_needs(fasta, tmp_path, capsys):
+  # A 9-mer's first budget is 0 at k = 5; it matches there, so no other index is built.
+  search(fasta, tmp_path, ['MKTAYIAKQ'], best_match=True)
+  out = capsys.readouterr().out
+  assert 'Indexes:  round 1 needs k=5; found none; building k=5\n' in out
+  assert sorted(p.name for p in tmp_path.glob('*.pepidx')) == ['p_5mers.pepidx']
+
+
+def test_a_later_best_match_round_builds_its_index_when_it_gets_there(fasta, tmp_path, capsys):
+  # No C in the proteome: the 9-mer goes past round 1, and each smaller k is built on the way.
+  search(fasta, tmp_path, ['CCCCCCCCC'], best_match=True)
+  out = capsys.readouterr().out
+  assert re.search(r'\n  k=[234]: building\.\.\. done in [\d.]+ s\n', out)
+  assert 'No preprocessed file found' not in out
+
+
+def test_counts_neither_builds_for_nor_counts_epitopes(fasta, tmp_path, capsys):
+  search(fasta, tmp_path, ['MKTAYIAKQ', 'M5, K6, T7'], counts_only=True)
+  out = capsys.readouterr().out
+  assert 'Queries:  1 peptide (9 aa), 1 discontinuous epitope (not counted), counts up to 0 mismatches\n' in out
+  assert 'Indexes:  need k=5; found none; building k=5\n' in out
+  assert re.search(r'\nCount done in [\d.]+ s: 1 of 1 queries matched, 2 hits\n', out)
+
+
+@pytest.mark.parametrize('kwargs, hits', [({}, 4), ({'best_match': True}, 2), ({'counts_only': True}, 4)])
+def test_repeated_queries_are_counted_once_per_position(fasta, tmp_path, capsys, kwargs, hits):
+  # Two records with the same ID and sequence are two queries, as the table shows them.
+  queries = tmp_path / 'q.fasta'
+  queries.write_text('>a\nMKTAYIAKQ\n>a\nMKTAYIAKQ\n>b\nCCCCCCCCC\n')
+  search(fasta, tmp_path, str(queries), **kwargs)
+  out = capsys.readouterr().out
+  assert re.search(rf' done in [\d.]+ s: 2 of 3 queries matched, {hits} hits\n', out)
+
+
+@pytest.mark.parametrize('seconds, text', [(95.2, '1 min 35 s'), (119.6, '2 min 0 s'), (179.7, '3 min 0 s')])
+def test_elapsed_rounds_to_whole_seconds_before_splitting_minutes(seconds, text):
+  assert elapsed(time.perf_counter() - seconds) == text
+
+
+def test_a_missing_fasta_fails_before_any_build_is_announced(tmp_path, capsys):
+  with pytest.raises(FileNotFoundError):
+    search(tmp_path / 'nope.fasta', tmp_path, ['MKTAYIAKQ'])
+  assert 'building' not in capsys.readouterr().out
+
+
+def test_no_fasta_is_read_when_no_index_is_needed(fasta, tmp_path, capsys, monkeypatch):
+  def unexpected(_):
+    raise AssertionError('the FASTA was read')
+  monkeypatch.setattr(preprocessor_module, '_fasta_counts', unexpected)
+  search(fasta, tmp_path, ['AB CD'])
+  assert 'Indexes:  none needed\n' in capsys.readouterr().out

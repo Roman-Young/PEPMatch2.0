@@ -143,17 +143,13 @@ def built_from(path, fasta):
 
 def ready_index(fasta, path, k):
   """`path` once it holds a complete k-mer index of `fasta`'s current content: built if it is
-  missing and rebuilt if the FASTA's content changed since (see built_from). An index whose
-  FASTA is gone is used as it is."""
-  if os.path.isfile(path):
-    check_index(path, k)
-    if not os.path.isfile(fasta) or built_from(path, fasta):
-      return path
-    print(f"{fasta} changed since {path} was built; rebuilding it...")
-  else:
-    print(f"No preprocessed file found for k={k}, building index now (this may take a moment)...")
-  build_index(fasta, k, path)
-  check_index(path, k)
+  missing and rebuilt if the FASTA's content changed since (see built_from), with the same
+  progress line prepare_indexes prints. An index whose FASTA is gone is used as it is."""
+  state = index_state(fasta, path, k)
+  if state != 'ready':
+    if not os.path.isfile(fasta):
+      raise FileNotFoundError(f'Proteome file not found: {fasta}')
+    build_reporting(fasta, k, path, state)
   return path
 
 
@@ -162,7 +158,8 @@ def elapsed(start):
   seconds = time.perf_counter() - start
   if seconds < 90:
     return f'{seconds:.1f} s'
-  return f'{int(seconds // 60)} min {seconds % 60:.0f} s'
+  minutes, rest = divmod(round(seconds), 60)   # rounded first, so never "1 min 60 s"
+  return f'{minutes} min {rest} s'
 
 
 def index_state(fasta, path, k):
@@ -177,37 +174,47 @@ def index_state(fasta, path, k):
   return 'changed'
 
 
-def prepare_indexes(fasta, paths, name):
+def build_reporting(fasta, k, path, state, place=''):
+  """Build the k-mer index at `path` (state 'missing' or 'changed', see index_state) on one
+  progress line, `place` naming its place in a list of builds, e.g. ' (2 of 3)'."""
+  what = f'{fasta} changed since it was built, rebuilding' if state == 'changed' else 'building'
+  print(f'  k={k}{place}: {what}...', end='', flush=True)
+  start = time.perf_counter()
+  build_index(fasta, k, path)
+  check_index(path, k)
+  print(f' done in {elapsed(start)}', flush=True)
+
+
+def prepare_indexes(fasta, paths, name, need='need'):
   """Make every index in `paths` ({k: path}) ready to search, saying what is being done: the
   proteome, which indexes are needed, which were found and which have to be built, and how
-  long each build took. With no k option, this is how a user sees what a search costs."""
+  long each build took. With no k option, this is how a user sees what a search costs.
+  `need` words the request, e.g. 'round 1 needs' when later rounds may ask for more."""
   ks = sorted(paths)
   states = {k: index_state(fasta, paths[k], k) for k in ks}
   found = [k for k in ks if states[k] == 'ready']
   todo = [k for k in ks if states[k] != 'ready']
+  if todo and not os.path.isfile(fasta):
+    raise FileNotFoundError(f'Proteome file not found: {fasta}')
 
-  # A ready index already holds the counts; reading the FASTA is only needed without one.
+  # A ready index already holds the counts; the FASTA is read for them only when an index is
+  # about to be built from it anyway.
   if found:
     counts = _index_counts(paths[found[0]])
   else:
-    counts = _fasta_counts(fasta) if os.path.isfile(fasta) else None   # a missing FASTA fails at the build
+    counts = _fasta_counts(fasta) if todo else None
   print(f'Proteome: {name} ({fasta})' + (f', {counts[0]:,} proteins, {counts[1]:,} residues' if counts else ''))
   if not ks:
     print('Indexes:  none needed')
     return paths
-  line = f'Indexes:  need k={",".join(map(str, ks))}; '
+  line = f'Indexes:  {need} k={",".join(map(str, ks))}; '
   line += 'found all' if not todo else f'found {"k=" + ",".join(map(str, found)) if found else "none"}'
   if todo:
     line += f'; building k={",".join(map(str, todo))}'
   print(line)
 
   for i, k in enumerate(todo, 1):
-    what = f'{fasta} changed since it was built, rebuilding' if states[k] == 'changed' else 'building'
-    print(f'  k={k} ({i} of {len(todo)}): {what}...', end='', flush=True)
-    start = time.perf_counter()
-    build_index(fasta, k, paths[k])
-    check_index(paths[k], k)
-    print(f' done in {elapsed(start)}', flush=True)
+    build_reporting(fasta, k, paths[k], states[k], f' ({i} of {len(todo)})')
   return paths
 
 
