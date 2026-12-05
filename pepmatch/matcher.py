@@ -28,6 +28,12 @@ MIN_TARGET_LEN = 5
 # chance match: on the human proteome every such hit came from a 2-7 residue entry.
 SHORT_TARGET_CHANCE_RESIDUES = 5
 
+def _after_index_end(columns, names):
+  """`columns` with `names` placed right after Index end."""
+  i = columns.index('Index end') + 1
+  return columns[:i] + list(names) + columns[i:]
+
+
 def output_matches(df: pl.DataFrame, output_format: str, output_name: str) -> str:
   """Write the results to disk in `output_format`, appending the extension if absent, and
   return the path written."""
@@ -512,7 +518,7 @@ class Matcher:
     if self.best_match:
       misses = best_match_layout(misses)
     if self.reverses:
-      misses = self._with_null_span(misses, is_indels)
+      misses = self._as_forward(misses, is_indels)
     if not df.height:
       return misses
 
@@ -579,8 +585,8 @@ class Matcher:
       ]
       results = rs_discontinuous(pepidx_path, epitopes, self.max_mismatches)
       discontinuous_df = self._to_dataframe(results, [pepidx_path])
-      if self.reverses:   # a position list has no query span; null keeps the concat aligned
-        discontinuous_df = self._with_null_span(discontinuous_df, False)
+      if self.reverses:   # epitopes are searched forward only; the columns keep the concat aligned
+        discontinuous_df = self._as_forward(discontinuous_df, False)
 
     if self.best_match and self._no_match[0]:
       self._say_no_match(*self._no_match)
@@ -733,8 +739,8 @@ class Matcher:
     index and each short entry is searched against it with the same engine, at the k its own
     length gets (k_for, as in the forward search). The hits are then reported from the
     query's side: Matched Sequence is the whole entry, Index start/end span all of it, Query
-    start/end say where it landed in the query, and edit positions are numbered along the
-    query. It runs on its own whenever it can find something: lengths are checked first, and
+    start/end say where it landed in the query (_merge_short_targets turns them into Query
+    Span), and edit positions are numbered along the query. It runs on its own whenever it can find something: lengths are checked first, and
     it stops there when no entry of MIN_TARGET_LEN or more is shorter than the longest query;
     otherwise only the queries longer than the shortest such entry are indexed. Returns None
     when nothing was found."""
@@ -831,28 +837,25 @@ class Matcher:
     return df.with_columns(
       pl.Series('Query start', [h[2] for h in hits], dtype=pl.Int64),
       pl.Series('Query end', [h[3] for h in hits], dtype=pl.Int64),
-    ).select(self._span_columns(self._final_columns(is_indels))).with_columns(
+    ).select(_after_index_end(self._final_columns(is_indels), ['Query start', 'Query end'])).with_columns(
       pl.Series('_run', [runs[h[0] - 1] for h in hits], dtype=pl.Int64),
     )
 
   def _merge_short_targets(self, forward, short):
-    """Add the short-target hits to the forward results without changing any forward row.
-    Forward hits span the whole query. A short-target hit the forward search already
-    reported -- an entry shorter than the query only by the indels it absorbs -- is kept
-    in its forward row. A query's miss row goes once it has a short-target hit."""
-    is_indels = self.max_indels > 0
-    columns = self._span_columns(self._final_columns(is_indels))
-    hit = pl.col('Matched Sequence').is_not_null()
-    forward = forward.with_columns(
-      pl.when(hit).then(pl.lit(1, dtype=pl.Int64)).alias('Query start'),
-      pl.when(hit).then(pl.col('Query Sequence').str.len_chars().cast(pl.Int64)).alias('Query end'),
-    ).select(columns)
+    """Add the reverse hits to the forward results without changing any forward row, and give
+    every row its Direction and Query Span: forward hits (the whole query on an entry) read
+    'forward' with no span, reverse hits 'reverse' with the span of the query the entry covers,
+    as 'start-end', 1-based. A reverse hit the forward search already reported -- an entry
+    shorter than the query only by the indels it absorbs -- is kept once, as its forward row.
+    A query's miss row goes once it has a reverse hit; miss rows have neither column."""
+    forward = self._as_forward(forward, self.max_indels > 0)
     if short is None:
       return forward
+    hit = pl.col('Matched Sequence').is_not_null()
 
     # Each query's rows stay together, in query order. Forward rows come query by query, at
     # least one each (a miss row if nothing hit), so a new (ID, sequence) pair starts the next
-    # query's run; the short-target rows carry the run of the query they were found in.
+    # query's run; the reverse rows carry the run of the query they were found in.
     # Repeated identical queries share a run, and their rows are the same anyway.
     same = pl.struct('Query ID', 'Query Sequence')
     forward = forward.with_columns(_run=same.ne_missing(same.shift(1)).cum_sum() - 1)
@@ -863,28 +866,32 @@ class Matcher:
            'Index start', 'Index end', 'Query start', 'Query end']
     # A forward search that hit nothing leaves its text columns typed Null, which cannot be
     # joined against strings.
-    forward_keys = forward.filter(hit).select(key).cast(dict(short.select(key).schema))
+    forward_keys = forward.filter(hit).with_columns(
+      pl.lit(1, dtype=pl.Int64).alias('Query start'),
+      pl.col('Query Sequence').str.len_chars().cast(pl.Int64).alias('Query end'),
+    ).select(key).cast(dict(short.select(key).schema))
     short = short.join(forward_keys, on=key, how='anti', maintain_order='left')
+    short = short.with_columns(
+      pl.lit('reverse').alias('Direction'),
+      pl.concat_str(pl.col('Query start'), pl.lit('-'), pl.col('Query end')).alias('Query Span'),
+    ).select(forward.columns)
 
     gained = short.select('Query ID', 'Query Sequence').unique()
     forward = forward.with_row_index('_row')
     resolved = forward.filter(~hit).join(gained, on=['Query ID', 'Query Sequence'], how='semi').get_column('_row')
     forward = forward.filter(~pl.col('_row').is_in(resolved.implode())).drop('_row')
-    # The stable sort puts each query's short-target rows right after its forward rows.
+    # The stable sort puts each query's reverse rows right after its forward rows.
     merged = pl.concat([forward, short], how='vertical_relaxed')
     return merged.sort('_run', maintain_order=True).drop('_run')
 
-  def _span_columns(self, columns):
-    """`columns` with Query start / Query end placed after Index end."""
-    i = columns.index('Index end') + 1
-    return columns[:i] + ['Query start', 'Query end'] + columns[i:]
-
-  def _with_null_span(self, df, is_indels):
-    """`df` with empty Query start / Query end columns, for rows that have no query span."""
+  def _as_forward(self, df, is_indels):
+    """`df`, rows of a forward search only, with Direction 'forward' on its hits and no Query
+    Span; a miss row has neither."""
     return df.with_columns(
-      pl.lit(None, dtype=pl.Int64).alias('Query start'),
-      pl.lit(None, dtype=pl.Int64).alias('Query end'),
-    ).select(self._span_columns(self._final_columns(is_indels)))
+      pl.when(pl.col('Matched Sequence').is_not_null()).then(pl.lit('forward')).otherwise(None)
+        .cast(pl.Utf8).alias('Direction'),
+      pl.lit(None, dtype=pl.Utf8).alias('Query Span'),
+    ).select(_after_index_end(self._final_columns(is_indels), ['Direction', 'Query Span']))
 
   def _recall_warning(self, edits, what='query peptides', lengths=None):
     """Warn about peptides too short for the seed guarantee: below 2 * (edits + 1) residues

@@ -165,7 +165,7 @@ def test_sequence_before_the_first_header_is_left_out_with_a_warning(tmp_path, c
   # p1 is MKTAYIAKQ alone: the long query holds it (the reverse search, query 10-18), and it
   # never holds the long query, as it would with ORPHANSEQ glued on.
   assert hits(df) == [('MKTAYIAKQ', 'p1.1', 1), ('ORPHANSEQMKTAYIAKQ', 'p1.1', 1)]
-  assert df.filter(pl.col('Query Sequence') == 'ORPHANSEQMKTAYIAKQ')['Query start'].to_list() == [10]
+  assert df.filter(pl.col('Query Sequence') == 'ORPHANSEQMKTAYIAKQ')['Query Span'].to_list() == ['10-18']
   assert '1 sequence line(s) before its first ">" header' in capsys.readouterr().out
 
 

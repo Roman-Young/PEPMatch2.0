@@ -152,6 +152,17 @@ def _apply(window, offset, edits):
   return results
 
 
+def query_span(row):
+  """(start, end) of the query a row covers: all of it for a forward row, its Query Span for
+  a reverse one; None when the two columns disagree with each other."""
+  if row['Direction'] == 'forward' and row['Query Span'] is None:
+    return 1, len(row['Query Sequence'])
+  if row['Direction'] == 'reverse' and row['Query Span'] is not None:
+    start, end = row['Query Span'].split('-')
+    return int(start), int(end)
+  return None
+
+
 def check_case(tmp_path, seed, mode):
   """Problems found for one random case; empty when the engine agrees with the definition."""
   rng = random.Random(seed * 31 + list(MODES).index(mode))
@@ -170,7 +181,12 @@ def check_case(tmp_path, seed, mode):
   for row in df.iter_rows(named=True):
     if row['Matched Sequence'] is None:
       continue
-    q, m, qs, qe = row['Query Sequence'], row['Matched Sequence'], row['Query start'], row['Query end']
+    q, m = row['Query Sequence'], row['Matched Sequence']
+    span = query_span(row)
+    if span is None:
+      problems.append(f"{mode} seed {seed}: Direction {row['Direction']} with Query Span {row['Query Span']}")
+      continue
+    qs, qe = span
     found.append((q, row['Protein ID'], m, row['Index start'], row['Index end'], qs, qe))
     # Positions must read along the full query: rebuilding the matched sequence from the
     # query window and the reported edits catches a label from the wrong side or offset.
@@ -218,7 +234,7 @@ def check_symmetry(tmp_path, seed, mode):
                 output_format='dataframe', **budget).match()
   edit_col = one.columns[8]
   a_side = {
-    (r['Protein ID'][:-2], r['Query start'], r['Query end'], r[edit_col])
+    (r['Protein ID'][:-2], *query_span(r), r[edit_col])
     for r in one.iter_rows(named=True)
     if r['Matched Sequence'] is not None and r['Matched Sequence'] == bs[r['Protein ID'][:-2]]
     and r['Index start'] == 1 and r['Index end'] == len(r['Matched Sequence'])
