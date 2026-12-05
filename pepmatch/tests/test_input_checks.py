@@ -213,11 +213,11 @@ def test_a_run_of_only_unsearchable_queries_returns_misses(tmp_path):
   assert df.height == 2 and df['Matched Sequence'].is_null().all()
 
 
-@pytest.mark.parametrize('queries, rows', [(['M1, T3'], []), (['M1, T3', ''], [('2', '', None, 0)])])
+@pytest.mark.parametrize('queries, rows', [(['M1, T3'], []), (['M1, T3', ''], [('2', '', None, 0, 0, 0)])])
 def test_counts_only_without_searchable_peptides(tmp_path, queries, rows):
   # Epitopes are not counted; an unsearchable query is counted as 0.
   df = search(proteome(tmp_path), tmp_path, queries, counts_only=True)
-  assert df.columns == ['Query ID', 'Query Sequence', 'Mismatches', 'Count'] and df.rows() == rows
+  assert df.columns == ['Query ID', 'Query Sequence', 'Mismatches', 'Count', 'Forward', 'Reverse'] and df.rows() == rows
 
 
 def test_a_discontinuous_epitope_may_omit_the_spaces(tmp_path):

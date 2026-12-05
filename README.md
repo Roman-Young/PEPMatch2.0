@@ -157,7 +157,7 @@ df = Matcher(
   counts_only=True
 ).match()
 ```
-Returns columns `Query ID`, `Query Sequence`, `Mismatches`, and `Count` — one row per peptide per mismatch level that has at least one hit. Honors `output_format`; not supported with `best_match`.
+Returns columns `Query ID`, `Query Sequence`, `Mismatches` (`Indels` with `max_indels`), `Count`, `Forward`, and `Reverse`: one row per peptide per level that has at least one hit, where `Forward` counts hits that hold the whole peptide, `Reverse` counts proteome entries found inside it (see Short Targets), and `Count = Forward + Reverse`. These equal the rows the matching search returns per level and `Direction`. A peptide with no hit gets one row with an empty level and all counts 0. Discontinuous epitopes are not counted. Honors `output_format`; not supported with `best_match`.
 
 #### Short Targets
 
@@ -171,7 +171,7 @@ df = Matcher(
 ```
 Every exact, mismatch and indel search has two columns after `Index end`. `Direction` is `forward` for a hit that holds the whole query (what PEPMatch has always reported, discontinuous epitope hits included) and `reverse` for an entry found inside the query. `Query Span` gives, for a reverse hit only, the 1-based positions of the query the entry covers, such as `3-12`; it is empty for forward hits. A query that found nothing has neither. The forward rows are unchanged, and each query's reverse rows follow its own forward rows. As for a short query, an entry shorter than 2 × (edits + 1) residues (a 5-residue entry with 2 mismatches) is searched with a recall warning: an exact placement is always found, some with edits may be missed. A warning also flags hits that share fewer than 5 residues with their query, since sequences that short often occur in a query by chance.
 
-The reverse search is not yet done in `best_match` or `counts_only`, whose output has neither column, or for discontinuous epitopes (searched forward only).
+Counts (`counts_only`) include the reverse hits in their `Reverse` column. The reverse search is not yet done in `best_match`, whose output has neither `Direction` nor `Query Span`, or for discontinuous epitopes (searched forward only).
 
 #### Query Input Formats
 

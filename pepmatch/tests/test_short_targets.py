@@ -378,10 +378,10 @@ def test_best_match_does_not_search_in_reverse(tmp_path, capsys):
   assert 'inside the queries' not in capsys.readouterr().out
 
 
-def test_counts_do_not_search_in_reverse_yet(tmp_path, capsys):
+def test_counts_count_reverse_hits(tmp_path, capsys):
   df = search(tmp_path, {'T': QUERY[2:12]}, counts_only=True)
-  assert df['Count'].to_list() == [0]
-  assert 'inside the queries' not in capsys.readouterr().out
+  assert df.select('Mismatches', 'Count', 'Forward', 'Reverse').rows() == [(0, 1, 0, 1)]
+  assert 'Counting 1 entries of db (5+ aa, shorter than the longest query) inside the queries' in capsys.readouterr().out
 
 
 def test_the_short_targets_option_is_gone(tmp_path):

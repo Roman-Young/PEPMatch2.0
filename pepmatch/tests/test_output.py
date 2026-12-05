@@ -101,7 +101,7 @@ def test_pandas_counts_only(proteome_path, query_path):
     output_format='pandas',
   ).match()
   assert isinstance(df, pd.DataFrame)
-  assert list(df.columns) == ['Query ID', 'Query Sequence', 'Mismatches', 'Count']
+  assert list(df.columns) == ['Query ID', 'Query Sequence', 'Mismatches', 'Count', 'Forward', 'Reverse']
   assert len(df) > 0
 
 
