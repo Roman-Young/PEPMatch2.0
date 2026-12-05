@@ -125,12 +125,11 @@ def test_indels_and_mismatches_mutually_exclusive_raises():
     )
 
 
-def test_max_indels_and_best_match_raises():
-  with pytest.raises(ValueError, match='not yet supported together'):
-    Matcher(
-      query=['NALVEATRFC'], proteome_file='unused.fasta',
-      max_indels=1, best_match=True
-    )
+def test_max_indels_and_best_match_is_a_ceiling_up_to_2():
+  # Best match takes max_indels as a ceiling (test_best_match_indels.py); past 2 still raises.
+  Matcher(query=['NALVEATRFC'], proteome_file='unused.fasta', max_indels=1, best_match=True)
+  with pytest.raises(ValueError, match='max_indels > 2'):
+    Matcher(query=['NALVEATRFC'], proteome_file='unused.fasta', max_indels=3, best_match=True)
 
 
 def test_max_indels_and_counts_only_raises():

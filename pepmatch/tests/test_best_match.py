@@ -164,12 +164,11 @@ def test_best_match_returns_one_row_per_query_hits_and_misses(tmp_path):
   assert df.filter(pl.col('Query Sequence') == 'WWWWWWWWWW').row(0, named=True)['Matched Sequence'] is None
 
 
-def test_best_match_with_max_indels_raises():
-  with pytest.raises(ValueError, match='not yet supported together'):
-    Matcher(
-      query=['NALVEATRFC'], proteome_file='unused.fasta',
-      max_indels=1, best_match=True
-    )
+def test_best_match_with_max_indels_is_a_ceiling_up_to_2():
+  # Best match takes max_indels as a ceiling (test_best_match_indels.py); past 2 still raises.
+  Matcher(query=['NALVEATRFC'], proteome_file='unused.fasta', max_indels=1, best_match=True)
+  with pytest.raises(ValueError, match='max_indels > 2'):
+    Matcher(query=['NALVEATRFC'], proteome_file='unused.fasta', max_indels=3, best_match=True)
 
 
 def test_best_match_with_counts_only_raises():

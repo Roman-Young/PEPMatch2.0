@@ -8,7 +8,9 @@ from pepmatch import Matcher
 from pepmatch.matcher import best_match_budgets, index_ks, pick_best_rows
 
 # Best match with a ceiling: -m N caps the mismatch ladder at N (0 = exact only), and a
-# query with nothing within the ceiling gets one "no match" row. Best match reports its edits
+# query with nothing within the ceiling gets one "no match" row. These tests are about the
+# mismatch ladder, so best() turns indels off unless a test passes max_indels; best match with
+# indels is in test_best_match_indels.py. Best match reports its edits
 # as Mutations / Mutation Type / Mutated Positions, since it is the one mode that will mix
 # mismatches and indels.
 BEST_MATCH_COLUMNS = [
@@ -33,6 +35,7 @@ def fasta(tmp_path):
 
 
 def best(fasta, tmp_path, query, **kwargs):
+  kwargs.setdefault('max_indels', 0)
   return Matcher(query=query, proteome_file=str(fasta), preprocessed_files_path=str(tmp_path),
                  best_match=True, **kwargs).match()
 
@@ -119,8 +122,8 @@ def test_best_match_budgets_stop_at_the_ceiling(length, cap, expected):
 
 
 def test_a_ceiling_limits_the_indexes_best_match_needs():
-  assert index_ks([15], best_match=True, cap=0) == [5]
-  assert index_ks([15], best_match=True) == [2, 3, 5]
+  assert index_ks([15], best_match=True, mismatch_cap=0, indel_cap=0) == [5]
+  assert index_ks([15], best_match=True, indel_cap=0) == [2, 3, 5]
 
 
 def test_the_ceiling_only_ever_turns_a_match_beyond_it_into_no_match(tmp_path):
@@ -230,15 +233,16 @@ def test_a_ceiling_ends_the_rounds_without_an_empty_one(fasta, tmp_path, capsys)
 #   -b -i 0       mismatches uncapped
 #   -b -m 0 -i 0  exact only
 def test_indels_off_leaves_mismatches_uncapped(fasta, tmp_path):
-  queries = ['MKTAYIAKQRQ', THREE_OFF, 'M' * 40]
-  assert best(fasta, tmp_path, queries, max_indels=0).equals(best(fasta, tmp_path, queries))
+  df = best(fasta, tmp_path, ['MKTAYIAKQRQ', THREE_OFF, 'M' * 40], max_indels=0)
+  assert df['Mutations'].to_list() == [0, 3, None]
+  assert df['Mutation Type'].to_list() == ['exact', 'mismatch', 'no match']
 
 
 def test_mismatches_and_indels_off_is_exact_only(fasta, tmp_path):
   queries = ['MKTAYIAKQRQ', THREE_OFF, 'MKTAYIAKQRE']
   df = best(fasta, tmp_path, queries, max_mismatches=0, max_indels=0)
   assert df['Mutation Type'].to_list() == ['exact', 'no match', 'no match']
-  assert df.equals(best(fasta, tmp_path, queries, max_mismatches=0))
+  assert df['Matched Sequence'].to_list() == ['MKTAYIAKQRQ', None, None]
 
 
 def test_a_protein_with_no_name_ties_with_a_fragment_as_before(tmp_path):

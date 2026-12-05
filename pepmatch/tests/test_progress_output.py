@@ -74,7 +74,8 @@ def test_a_changed_fasta_says_why_its_index_is_rebuilt(fasta, tmp_path, capsys):
   ({'max_mismatches': 2}, 'up to 2 mismatches'),
   ({'max_indels': 1}, 'up to 1 indel'),
   ({'max_indels': 2}, 'up to 2 indels'),
-  ({'best_match': True}, 'best match (fewest mismatches)'),
+  ({'best_match': True}, 'best match (fewest edits: any number of mismatches or up to 2 indels)'),
+  ({'best_match': True, 'max_indels': 0}, 'best match (fewest mismatches)'),
   ({'max_mismatches': 1, 'short_targets': True}, 'up to 1 mismatch, plus short targets'),
 ])
 def test_the_queries_line_names_the_search(fasta, tmp_path, capsys, kwargs, mode):

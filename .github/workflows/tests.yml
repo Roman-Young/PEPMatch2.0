@@ -70,6 +70,8 @@ jobs:
             test-file: pepmatch/tests/test_budget_defaults.py
           - name: Best Match Ceiling
             test-file: pepmatch/tests/test_best_match_ceiling.py
+          - name: Best Match Indels
+            test-file: pepmatch/tests/test_best_match_indels.py
 
     steps:
     - name: Checkout Code
