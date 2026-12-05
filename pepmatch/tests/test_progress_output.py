@@ -76,7 +76,6 @@ def test_a_changed_fasta_says_why_its_index_is_rebuilt(fasta, tmp_path, capsys):
   ({'max_indels': 2}, 'up to 2 indels'),
   ({'best_match': True}, 'best match (fewest edits: any number of mismatches or up to 2 indels)'),
   ({'best_match': True, 'max_indels': 0}, 'best match (fewest mismatches)'),
-  ({'max_mismatches': 1, 'short_targets': True}, 'up to 1 mismatch, plus short targets'),
   ({'counts_only': True, 'max_mismatches': 1}, 'counts up to 1 mismatch'),
   ({'counts_only': True, 'max_indels': 2}, 'counts up to 2 indels'),
 ])

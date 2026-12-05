@@ -162,7 +162,10 @@ def test_a_record_with_an_empty_header_is_its_own_protein(tmp_path):
 def test_sequence_before_the_first_header_is_left_out_with_a_warning(tmp_path, capsys):
   path = proteome(tmp_path, 'ORPHANSEQ\n\n>p1 first\nMKTAYIAKQ\n')
   df = search(path, tmp_path, ['ORPHANSEQMKTAYIAKQ', 'MKTAYIAKQ'])
-  assert hits(df) == [('MKTAYIAKQ', 'p1.1', 1)]
+  # p1 is MKTAYIAKQ alone: the long query holds it (the reverse search, query 10-18), and it
+  # never holds the long query, as it would with ORPHANSEQ glued on.
+  assert hits(df) == [('MKTAYIAKQ', 'p1.1', 1), ('ORPHANSEQMKTAYIAKQ', 'p1.1', 1)]
+  assert df.filter(pl.col('Query Sequence') == 'ORPHANSEQMKTAYIAKQ')['Query start'].to_list() == [10]
   assert '1 sequence line(s) before its first ">" header' in capsys.readouterr().out
 
 
@@ -259,8 +262,7 @@ def test_the_cli_accepts_a_custom_proteome_name(tmp_path, monkeypatch):
   assert sorted(p.name for p in tmp_path.glob('*.pepidx')) == ['custom_5mers.pepidx']
 
 
-@pytest.mark.parametrize('mode', [dict(), dict(max_mismatches=1), dict(max_indels=1), dict(best_match=True),
-                                  dict(short_targets=True)])
+@pytest.mark.parametrize('mode', [dict(), dict(max_mismatches=1), dict(max_indels=1), dict(best_match=True)])
 def test_an_unsearchable_query_keeps_its_place_in_query_order(tmp_path, mode):
   # Its miss row sits where the query was given, like any other miss, not after every other row.
   queries = ['', 'MKTAYIAKQ', 'A B', 'GGGGGGGGG', 'MKTAYIAKQ', '']
@@ -269,7 +271,7 @@ def test_an_unsearchable_query_keeps_its_place_in_query_order(tmp_path, mode):
   assert df['Query Sequence'].to_list() == queries
 
 
-@pytest.mark.parametrize('mode', [dict(), dict(max_mismatches=1), dict(short_targets=True)])
+@pytest.mark.parametrize('mode', [dict(), dict(max_mismatches=1)])
 def test_a_fasta_header_in_a_txt_query_is_a_miss_with_a_warning(tmp_path, capsys, mode):
   # A FASTA saved as .txt: the header line is set aside instead of breaking the short-target
   # search's queries file (it used to raise IndexError there).

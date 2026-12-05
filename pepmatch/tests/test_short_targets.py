@@ -86,13 +86,20 @@ def write_entries(path, entries):
   return path
 
 
-def search(tmp_path, entries, query=None, short_targets=True, **kwargs):
+def search(tmp_path, entries, query=None, **kwargs):
   """Search `query` (default [QUERY]) against a FASTA of `entries` (name -> sequence)."""
   fasta = write_entries(tmp_path / 'db.fasta', entries)
   return Matcher(
     query=query or [QUERY], proteome_file=str(fasta), preprocessed_files_path=str(tmp_path),
-    output_format='dataframe', short_targets=short_targets, **kwargs,
+    output_format='dataframe', **kwargs,
   ).match()
+
+
+def forward_only(monkeypatch, tmp_path, entries, **kwargs):
+  """The same search with no entry long enough to be searched in reverse."""
+  with monkeypatch.context() as m:
+    m.setattr('pepmatch.matcher.MIN_TARGET_LEN', 10 ** 6)
+    return search(tmp_path, entries, **kwargs)
 
 
 def hits(df):
@@ -110,12 +117,24 @@ def hits(df):
   (QUERY[2:12], 3, 12),    # interior: holds only one of the query's 8-mer tiles
   (QUERY[6:16], 7, 16),    # suffix
   (QUERY[4:12], 5, 12),    # 8-mer
-  (QUERY[3:8], 4, 8),      # 5-mer
-  (QUERY[6:8], 7, 8),      # 2-mer, the exact-search floor
+  (QUERY[3:8], 4, 8),      # 5-mer, the floor (MIN_TARGET_LEN)
 ])
 def test_exact_entry_inside_query(tmp_path, target, q_start, q_end):
   df = search(tmp_path, {'T': target})
   assert hits(df) == [('T.1', target, 0, '[]', 1, len(target), q_start, q_end)]
+
+
+@pytest.mark.parametrize('target', [QUERY[3:7], QUERY[6:8], QUERY[6:7]])
+def test_entries_below_the_floor_are_not_searched_in_reverse(tmp_path, capsys, target):
+  # 4 residues or fewer: skipped (MIN_TARGET_LEN = 5, pending Dan's confirmation).
+  df = search(tmp_path, {'T': target, 'L': 'GGGG' + QUERY + 'GGGG'})
+  assert [h[0] for h in hits(df)] == ['L.1']
+  assert 'inside the queries' not in capsys.readouterr().out
+
+
+def test_the_progress_line_names_the_floor(tmp_path, capsys):
+  search(tmp_path, {'T': QUERY[2:12]})
+  assert 'Searching 1 entries of db (5+ aa, shorter than the longest query) inside the queries' in capsys.readouterr().out
 
 
 @pytest.mark.parametrize('target, mismatches, positions, q_start, q_end', [
@@ -242,7 +261,7 @@ def test_file_output_carries_query_span(tmp_path, fmt):
   fasta = write_entries(tmp_path / 'db.fasta', {'T': QUERY[2:12]})
   out = tmp_path / 'results'
   Matcher(query=[QUERY], proteome_file=str(fasta), preprocessed_files_path=str(tmp_path),
-          output_format=fmt, output_name=str(out), short_targets=True).match()
+          output_format=fmt, output_name=str(out)).match()
   path = Path(f'{out}.{fmt}')
   assert path.exists()
   if fmt in ('csv', 'tsv'):
@@ -250,11 +269,32 @@ def test_file_output_carries_query_span(tmp_path, fmt):
     assert df.select('Query start', 'Query end').row(0) == (3, 12)
 
 
-def test_no_short_entries_only_adds_the_span(tmp_path):
-  entries = {'L1': 'GGGG' + QUERY + 'GGGG', 'L2': 'WWWWWWWWWWWWWWWWWWWWWWWW'}
-  off = search(tmp_path, entries, short_targets=False)
-  on = search(tmp_path, entries)
-  plt.assert_frame_equal(on.drop('Query start', 'Query end'), off)
+@pytest.mark.parametrize('entries, query', [
+  ({'L1': 'GGGG' + QUERY + 'GGGG', 'L2': 'WWWWWWWWWWWWWWWWWWWWWWWW'}, [QUERY]),   # every entry longer
+  ({'S': QUERY[2:12]}, [QUERY[2:7], 'AKQRQ']),                                  # every query 5 aa or shorter
+  ({'S': QUERY[2:12], 'T': QUERY[2:8]}, [QUERY[2:8]]),                          # no entry shorter than a query
+])
+def test_no_reverse_search_when_no_entry_is_short_enough(monkeypatch, tmp_path, capsys, entries, query):
+  on = search(tmp_path, entries, query=query)
+  assert 'inside the queries' not in capsys.readouterr().out
+  plt.assert_frame_equal(on, forward_only(monkeypatch, tmp_path, entries, query=query))
+
+
+def test_only_queries_longer_than_an_entry_are_indexed(monkeypatch, tmp_path):
+  # A 6-residue query cannot hold a 9-residue entry, so it is left out of the queries index;
+  # the hits still name the right queries around it.
+  from pepmatch import matcher
+  indexed = []
+  real = matcher.rs_preprocess
+  def spy(fasta, k, out):
+    indexed.append(Path(fasta).read_text())
+    return real(fasta, k, out)
+  monkeypatch.setattr(matcher, 'rs_preprocess', spy)
+  queries = ['WWWWWW', QUERY, 'GGGGGG', 'SFVKSHFSRQLEE']
+  df = search(tmp_path, {'N9': QUERY[3:12], 'X': 'CCCCCCCCCCCCCCCCCCCCCCCCCCCCCC'}, query=queries)
+  assert indexed == [f'>1\n{QUERY}\n>2\nSFVKSHFSRQLEE\n']
+  assert df['Query ID'].to_list() == ['1', '2', '3', '4']
+  assert df['Matched Sequence'].to_list() == [None, QUERY[3:12], None, None]
 
 
 @pytest.mark.parametrize('kwargs', [{'max_mismatches': 2}, {'max_indels': 2}])
@@ -278,10 +318,21 @@ def test_a_long_entry_is_searched_at_the_k_cap(tmp_path):
   assert hits(df) == [('T.1', target, 0, '[]', 1, 25, 6, 30)]
 
 
-@pytest.mark.parametrize('kwargs', [{'best_match': True}, {'counts_only': True}])
-def test_short_targets_rejects_unsupported_modes(tmp_path, kwargs):
-  with pytest.raises(ValueError, match='short_targets'):
-    search(tmp_path, {'T': QUERY[2:12]}, **kwargs)
+def test_best_match_does_not_search_in_reverse(tmp_path, capsys):
+  df = search(tmp_path, {'T': QUERY[2:12]}, best_match=True)
+  assert 'Query start' not in df.columns and df['Mutation Type'].to_list() == ['no match']
+  assert 'inside the queries' not in capsys.readouterr().out
+
+
+def test_counts_do_not_search_in_reverse_yet(tmp_path, capsys):
+  df = search(tmp_path, {'T': QUERY[2:12]}, counts_only=True)
+  assert df['Count'].to_list() == [0]
+  assert 'inside the queries' not in capsys.readouterr().out
+
+
+def test_the_short_targets_option_is_gone(tmp_path):
+  with pytest.raises(TypeError, match='short_targets'):
+    search(tmp_path, {'T': QUERY[2:12]}, short_targets=True)
 
 
 @pytest.mark.parametrize('query', [' ' + QUERY, QUERY + '\n', QUERY[:8] + ' ' + QUERY[8:]])
@@ -307,15 +358,16 @@ INVARIANT_QUERIES = [QUERY, 'RQLEERLGLIEVQAPI', 'GGGGGGGGGGGG', 'TAYIAKQRQISF']
 
 
 @pytest.mark.parametrize('kwargs', [{}, {'max_mismatches': 1}, {'max_indels': 1}, {'max_indels': 2}])
-def test_forward_rows_are_unchanged(tmp_path, kwargs):
-  off = search(tmp_path, INVARIANT_ENTRIES, query=INVARIANT_QUERIES, short_targets=False, **kwargs)
+def test_forward_rows_are_unchanged(monkeypatch, tmp_path, kwargs):
+  off = forward_only(monkeypatch, tmp_path, INVARIANT_ENTRIES, query=INVARIANT_QUERIES, **kwargs)
   on = search(tmp_path, INVARIANT_ENTRIES, query=INVARIANT_QUERIES, **kwargs)
   hit = pl.col('Matched Sequence').is_not_null()
 
   # Forward hits span the whole query and are untouched.
   whole = (pl.col('Query start') == 1) & (pl.col('Query end') == pl.col('Query Sequence').str.len_chars())
   off_hits = off.filter(hit)
-  forward = on.filter(hit & whole).drop('Query start', 'Query end')
+  assert off_hits.filter(~whole).height == 0
+  forward = on.filter(hit & whole)
   plt.assert_frame_equal(forward.sort(forward.columns), off_hits.sort(off_hits.columns))
 
   # Each query's rows sit together, in query order, short-target rows after its forward rows.
@@ -342,28 +394,27 @@ def test_forward_rows_are_unchanged(tmp_path, kwargs):
   plt.assert_frame_equal(search(tmp_path, INVARIANT_ENTRIES, query=INVARIANT_QUERIES, **kwargs), on)
 
 
-@pytest.mark.parametrize('flag, rows', [([], [(None, None)]), (['--short_targets'], [(3, 12)])])
-def test_cli_switch_is_off_unless_given(tmp_path, monkeypatch, flag, rows):
+def test_the_cli_searches_in_reverse_with_no_flag(tmp_path, monkeypatch):
   from pepmatch.shell import run_matcher
   fasta = write_entries(tmp_path / 'db.fasta', {'T': QUERY[2:12]})
   queries = tmp_path / 'queries.txt'
   queries.write_text(QUERY + '\n')
   out = tmp_path / 'cli'
   monkeypatch.setattr('sys.argv', ['pepmatch-match', '-q', str(queries), '-p', str(fasta),
-                                   '-P', str(tmp_path), '-o', str(out), *flag])
+                                   '-P', str(tmp_path), '-o', str(out)])
   run_matcher()
-  df = pl.read_csv(f'{out}.csv')
-  if flag:
-    assert df.select('Query start', 'Query end').rows() == rows
-  else:
-    assert 'Query start' not in df.columns and df.height == 1 and df['Matched Sequence'][0] is None
+  assert pl.read_csv(f'{out}.csv').select('Query start', 'Query end').rows() == [(3, 12)]
+  monkeypatch.setattr('sys.argv', ['pepmatch-match', '-q', str(queries), '-p', str(fasta), '-s'])
+  with pytest.raises(SystemExit):   # -s is gone
+    run_matcher()
 
 
 def test_hits_too_short_to_mean_much_are_flagged(tmp_path, capsys):
-  # A 3-residue entry sits inside many queries by chance; a 9-residue one does not.
-  search(tmp_path, {'T3': QUERY[2:5], 'N9': QUERY[3:12]})
+  # A 5-residue entry one mismatch off shares 4 residues and sits inside many queries by
+  # chance; a 9-residue one does not.
+  search(tmp_path, {'M5': 'W' + QUERY[3:7], 'N9': QUERY[3:12]}, max_mismatches=1)
   out = capsys.readouterr().out
-  assert '1 short-target hit(s) share fewer than 5 residues with their query (entry lengths: [3])' in out
+  assert '1 short-target hit(s) share fewer than 5 residues with their query (entry lengths: [5])' in out
 
 
 def test_edits_count_against_the_residues_shared(tmp_path, capsys):

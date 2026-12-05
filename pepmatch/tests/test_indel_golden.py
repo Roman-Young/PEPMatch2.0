@@ -20,7 +20,9 @@ from pepmatch import Matcher
 # Re-recorded for per-length k (same rows as the v1.17.2 record; queries now come back in input
 # order and three queries list their hits in another order), and again when each query's hits
 # came to be listed by protein, then position, instead of in seed order (same rows; seed order
-# followed the proteome's k-mer counts). Regenerate only for a deliberate output change:
+# followed the proteome's k-mer counts), and again when the reverse search became automatic
+# (same rows plus the Query start / Query end columns; every proteome entry is longer than the
+# queries, so no reverse rows). Regenerate only for a deliberate output change:
 #   python pepmatch/tests/test_indel_golden.py --write
 DATA = Path(__file__).parent / 'data'
 EXPECTED = DATA / 'indel_golden_expected.csv'

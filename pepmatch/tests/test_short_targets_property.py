@@ -1,6 +1,6 @@
 """Randomized checks of the short-target search against an independent definition.
 
-With short_targets on, a hit is either the forward search's (the whole query on a window of
+With the reverse search (automatic), a hit is either the forward search's (the whole query on a window of
 an entry, unchanged from today) or a containment (the whole entry on a window of a longer
 query). Both are enumerated directly here -- Hamming distance over windows, or the
 indel2_brute_force oracle with the roles swapped -- never by running the engine.
@@ -160,7 +160,7 @@ def check_case(tmp_path, seed, mode):
   proteome = write_fasta(tmp_path / f'entries_{seed}_{mode}.fasta', entries)
   df = Matcher(
     query=queries, proteome_file=str(proteome), preprocessed_files_path=str(tmp_path),
-    output_format='dataframe', short_targets=True,
+    output_format='dataframe',
     **({'max_mismatches': edits} if kind == 'mm' else {'max_indels': edits}),
   ).match()
 
@@ -215,7 +215,7 @@ def check_symmetry(tmp_path, seed, mode):
 
   forward_db = write_fasta(tmp_path / f'bs_{seed}_{mode}.fasta', bs)
   one = Matcher(query=[a], proteome_file=str(forward_db), preprocessed_files_path=str(tmp_path),
-                output_format='dataframe', short_targets=True, **budget).match()
+                output_format='dataframe', **budget).match()
   edit_col = one.columns[8]
   a_side = {
     (r['Protein ID'][:-2], r['Query start'], r['Query end'], r[edit_col])

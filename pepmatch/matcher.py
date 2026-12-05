@@ -18,10 +18,12 @@ FASTA_EXTENSIONS = {
   '.fasta', '.fas', '.fa', '.fna', '.ffn', '.faa', '.mpfa', '.frn'
 }
 
-# Shortest proteome entry the short-target search looks for inside the queries: a 1-residue
-# entry cannot hold even one 2-mer seed. Shorter entries than 2 * (edits + 1) are searched with
-# a recall warning (the PI's call: a warning, no floor).
-MIN_TARGET_LEN = 2
+# Shortest proteome entry the short-target (reverse) search looks for inside the queries:
+# entries of 4 residues or fewer are skipped. This floor of 5 is Roman's call for the automatic
+# reverse search (2026-12-05), PENDING DAN'S CONFIRMATION, and users must be told about it in the
+# release notes. Entries from 5 up to 2 * (edits + 1) - 1 residues are searched with a recall
+# warning, as a short forward query is.
+MIN_TARGET_LEN = 5
 # A short-target hit sharing fewer residues than this with the query is flagged as a likely
 # chance match: on the human proteome every such hit came from a 2-7 residue entry.
 SHORT_TARGET_CHANCE_RESIDUES = 5
@@ -353,16 +355,11 @@ class Matcher:
     sequence_version=True,
     counts_only=False,
     proteome_name='',
-    short_targets=False,
   ):
 
     max_mismatches = whole_budget('max_mismatches', max_mismatches)
     max_indels = whole_budget('max_indels', max_indels)
     check_search_options(max_mismatches, max_indels, best_match, counts_only)
-    if short_targets and best_match:
-      raise ValueError('short_targets and best_match are not yet supported together.')
-    if short_targets and counts_only:
-      raise ValueError('short_targets and counts_only are not yet supported together.')
     # A budget that was not passed is None. Best match takes the budgets as ceilings, where
     # a given 0 turns that kind of edit off and None leaves it uncapped; every other search
     # reads them through max_mismatches / max_indels, where not passed means 0.
@@ -382,7 +379,9 @@ class Matcher:
     self.output_format = output_format
     self.sequence_version = sequence_version
     self.counts_only = counts_only
-    self.short_targets = short_targets
+    # Exact, mismatch and indel searches also look for proteome entries shorter than a query
+    # inside it (_short_target_search); best match and counts do not yet.
+    self.reverses = not best_match and not counts_only
     self._ready_indexes = {}
     self._build_seconds = 0.0
     self.output_name = output_name or 'PEPMatch_results'
@@ -512,7 +511,7 @@ class Matcher:
       misses = self._miss_rows([(q, s) for q, s, _, _ in unsearchable], is_indels)
     if self.best_match:
       misses = best_match_layout(misses)
-    if self.short_targets:
+    if self.reverses:
       misses = self._with_null_span(misses, is_indels)
     if not df.height:
       return misses
@@ -567,7 +566,7 @@ class Matcher:
 
     if self.query:
       linear_df = self.best_match_search() if self.best_match else self._search()
-      if self.short_targets:   # best_match is rejected in __init__
+      if self.reverses:
         linear_df = self._merge_short_targets(linear_df, self._short_target_search())
     linear_df = self._add_unsearchable_misses(linear_df)
 
@@ -580,7 +579,7 @@ class Matcher:
       ]
       results = rs_discontinuous(pepidx_path, epitopes, self.max_mismatches)
       discontinuous_df = self._to_dataframe(results, [pepidx_path])
-      if self.short_targets:   # a position list has no query span; null keeps the concat aligned
+      if self.reverses:   # a position list has no query span; null keeps the concat aligned
         discontinuous_df = self._with_null_span(discontinuous_df, False)
 
     if self.best_match and self._no_match[0]:
@@ -618,8 +617,6 @@ class Matcher:
       mode = f'up to {_count(self.max_mismatches, "mismatch", "mismatches")}'
     else:
       mode = 'exact'
-    if self.short_targets:
-      mode += ', plus short targets'
     print(f'Queries:  {", ".join(parts + [mode])}')
     paths = {k: self._pepidx_path(k) for k in self._first_ks()}
     need = 'round 1 needs' if self.best_match else 'need'
@@ -736,19 +733,27 @@ class Matcher:
     length gets (k_for, as in the forward search). The hits are then reported from the
     query's side: Matched Sequence is the whole entry, Index start/end span all of it, Query
     start/end say where it landed in the query, and edit positions are numbered along the
-    query. Returns None when nothing was found."""
+    query. It runs on its own whenever it can find something: lengths are checked first, and
+    it stops there when no entry of MIN_TARGET_LEN or more is shorter than the longest query;
+    otherwise only the queries longer than the shortest such entry are indexed. Returns None
+    when nothing was found."""
     is_indels = self.max_indels > 0
     edits = self.max_indels if is_indels else self.max_mismatches
     longest = max(len(seq) for _, seq in self.query)
+    if longest <= MIN_TARGET_LEN:   # no entry is both long enough and shorter than a query
+      return None
     # Any of this proteome's indexes holds every entry's sequence, and they all number the
     # proteins the same way; the forward search has just made its smallest-k one ready.
     pepidx_path = self._index(min(self.index_ks()))
-    # (length, count) of the entries to search. The entries themselves stay in the index:
-    # rs_short_target_match reads them there and hands back only hits, so nothing that scales
-    # with the number of entries crosses into Python.
+    # (length, count) of the entries to search, shortest first. The entries themselves stay
+    # in the index: rs_short_target_match reads them there and hands back only hits, so
+    # nothing that scales with the number of entries crosses into Python.
     lengths = rs_short_lengths(pepidx_path, MIN_TARGET_LEN, longest)
     if not lengths:
       return None
+    # A query can hold only entries shorter than itself.
+    shortest = lengths[0][0]
+    searched = [i for i, (_, seq) in enumerate(self.query) if len(seq) > shortest]
 
     # One group per k: k_for never falls as length grows, so each k covers one length range
     # [lo, hi), at most len(SEARCH_KS) of them.
@@ -765,20 +770,22 @@ class Matcher:
     with tempfile.TemporaryDirectory() as tmp:
       queries_fasta = os.path.join(tmp, 'queries.fasta')
       with open(queries_fasta, 'w') as f:
-        for i, (_, seq) in enumerate(self.query):   # protein number i + 1 is query i
-          f.write(f'>{i + 1}\n{seq}\n')
+        # protein number n + 1 is query searched[n]
+        f.writelines(f'>{n + 1}\n{self.query[i][1]}\n' for n, i in enumerate(searched))
 
-      print(f"Searching {sum(count for _, count in lengths)} entries of {self.proteome_name} shorter than the "
-            f"longest query inside the queries ({'max_indels' if is_indels else 'max_mismatches'}={edits})...")
+      print(f"Searching {sum(count for _, count in lengths)} entries of {self.proteome_name} "
+            f"({MIN_TARGET_LEN}+ aa, shorter than the longest query) inside the queries "
+            f"({'max_indels' if is_indels else 'max_mismatches'}={edits})...")
       for k, lo, hi in groups:
         queries_index = os.path.join(tmp, f'queries_{k}mers.pepidx')
         rs_preprocess(queries_fasta, k, queries_index)
         cols = rs_short_target_match(pepidx_path, queries_index, lo, hi, edits, is_indels)
         for t_num, t_seq, win, q_num, n, qs, qe in zip(*cols):
-          query_id, query_seq = self.query[q_num - 1]
+          q = searched[q_num - 1] + 1   # 1-based place in self.query
+          query_id, query_seq = self.query[q - 1]
           # An entry as long as the query is the forward search's to find.
           if len(t_seq) < len(query_seq):
-            hits.append((q_num, t_num, qs, qe, query_id, query_seq, t_seq, win, n))
+            hits.append((q, t_num, qs, qe, query_id, query_seq, t_seq, win, n))
 
     if not hits:
       return None

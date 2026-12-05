@@ -161,16 +161,15 @@ Returns columns `Query ID`, `Query Sequence`, `Mismatches`, and `Count` — one 
 
 #### Short Targets
 
-A proteome entry shorter than the query, such as an epitope in an epitope database, can never contain the whole query, so a normal search never finds it. With `short_targets=True`, PEPMatch also reports every entry that lies inside a query within the same mismatch or indel budget.
+A proteome entry shorter than the query, such as an epitope in an epitope database, can never contain the whole query, so a plain forward search never finds it. Exact, mismatch and indel searches therefore also report every entry of 5 residues or more that lies inside a query within the same mismatch or indel budget. There is no option for it: the entry lengths are checked first, and this reverse search runs only when some entry of 5 or more residues is shorter than the longest query. **Entries of 4 residues or fewer are skipped.**
 ```python
 df = Matcher(
   query='peptides.fasta',
   proteome_file='epitopes.fasta',
-  max_mismatches=1,
-  short_targets=True
+  max_mismatches=1
 ).match()
 ```
-The flag adds two columns, `Query start` and `Query end`: the 1-based span of the query each hit covers; a normal hit spans the whole query. The rows of the normal search are unchanged, and each query's short-target rows follow its own rows. A warning flags hits that share fewer than 5 residues with their query, since sequences that short often occur in a query by chance. Not yet supported with `best_match` or `counts_only`.
+Two columns, `Query start` and `Query end`, give the 1-based span of the query each hit covers; a forward hit spans the whole query. The forward rows are unchanged, and each query's reverse rows follow its own rows. A warning flags hits that share fewer than 5 residues with their query, since sequences that short often occur in a query by chance. Not yet done in `best_match` or `counts_only`, or for discontinuous epitopes.
 
 #### Query Input Formats
 
@@ -194,7 +193,6 @@ pepmatch-match -q peptides.fasta -p human.fasta -m 0
 * `-f`, `--output_format`: Output format — `csv`, `tsv`, `xlsx`, `json` (default: `csv`).
 * `-o`, `--output_name`: Output file name (without extension).
 * `-v`, `--sequence_version`: Disable sequence versioning on protein IDs.
-* `-s`, `--short_targets`: Also report proteome entries shorter than the query that lie inside it (see Short Targets).
 * `-n`, `--proteome_name`: Name of the preprocessed index, if it was built with a custom `--proteome_name` (default: the proteome file's name).
 
 ### Output Formats
