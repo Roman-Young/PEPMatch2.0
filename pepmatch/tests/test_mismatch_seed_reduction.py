@@ -191,7 +191,8 @@ def test_counts_only_equals_brute_force(seed, tmp_path):
         used_k = _k(k, peptide, m)
         expected = Counter(hit[3] for hit in _expected(peptide, proteins, m, used_k))
         got = {level: count for (query_id, level), count in actual.items() if query_id == str(i + 1)}
-        assert got == dict(expected), f'{peptide} (m={m}, k={used_k})'
+        # a peptide with no hits has one row with no level and Count 0
+        assert got == (dict(expected) or {None: 0}), f'{peptide} (m={m}, k={used_k})'
 
 
 @pytest.mark.parametrize('m', MISMATCHES)

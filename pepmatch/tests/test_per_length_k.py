@@ -202,8 +202,10 @@ def test_the_engine_searches_each_peptide_against_its_slots_index_and_keeps_quer
     assert [tuple(c[i] for c in cols) for i, s in enumerate(row_slots) if s == slot] == list(zip(*alone))
   assert list(rs_match([paths[1]], peptides[:1], 0)[1]) == [0]   # no slots: every peptide to the first index
   qid, qseq, mm, count = rs_match_counts(paths, peptides, 1, slots)
-  # one row per mismatch level with a hit, peptide by peptide in the order given (c hits nothing)
-  assert [q for q, _ in itertools.groupby(zip(qid, qseq))] == peptides[:3]
+  # one row per mismatch level with a hit, peptide by peptide in the order given; c hits
+  # nothing, so its one row has no level and Count 0
+  assert [q for q, _ in itertools.groupby(zip(qid, qseq))] == peptides
+  assert (mm[-1], count[-1]) == (None, 0) and None not in mm[:-1]
   assert len(rs_indel_match(paths, peptides, 1, slots)) == 2
 
 
@@ -290,8 +292,9 @@ def test_best_match_checks_each_index_once(tmp_path, monkeypatch):
 def test_counts_say_where_an_unsearchable_query_went(tmp_path, capsys):
   proteins, _ = corpus(8)
   fasta = write_proteome(tmp_path, proteins)
-  search(fasta, tmp_path, [proteins[0][:9], 'AB CD'], counts_only=True)
-  assert 'cannot be searched and have no rows in the counts' in capsys.readouterr().out
+  df = search(fasta, tmp_path, [proteins[0][:9], 'AB CD'], counts_only=True)
+  assert 'cannot be searched and are counted as 0' in capsys.readouterr().out
+  assert df.filter(pl.col('Query Sequence') == 'AB CD').select('Mismatches', 'Count').rows() == [(None, 0)]
 
 
 def test_a_search_creates_a_missing_index_folder(tmp_path):

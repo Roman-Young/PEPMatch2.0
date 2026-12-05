@@ -74,11 +74,18 @@ fn rs_short_target_match(
     matching::run_short_target_match(proteome_path, queries_path, min_len, max_len, edits, indels)
 }
 
-/// Hits per (peptide, mismatch level), rows in query order; indexes chosen as in rs_match.
+/// Hits per (peptide, mismatch or indel level), rows in query order, one row with no level and
+/// Count 0 for a peptide with no hits; indexes chosen as in rs_match (rs_indel_match with `indels`).
 #[pyfunction]
-#[pyo3(signature = (pepidx_paths, peptides, max_mismatches, slots=None))]
-fn rs_match_counts(pepidx_paths: Vec<String>, peptides: Vec<(String, String)>, max_mismatches: usize, slots: Option<Vec<u8>>) -> PyResult<matching::CountColumns> {
-    matching::run_counts(pepidx_paths, peptides, max_mismatches, slots).map_err(value_error)
+#[pyo3(signature = (pepidx_paths, peptides, edits, slots=None, indels=false))]
+fn rs_match_counts(
+    pepidx_paths: Vec<String>,
+    peptides: Vec<(String, String)>,
+    edits: usize,
+    slots: Option<Vec<u8>>,
+    indels: bool,
+) -> PyResult<matching::CountColumns> {
+    matching::run_counts(pepidx_paths, peptides, edits, indels, slots).map_err(value_error)
 }
 
 /// Indel search; indexes chosen and results returned as in rs_match.

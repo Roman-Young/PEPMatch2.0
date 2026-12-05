@@ -328,8 +328,6 @@ def check_search_options(max_mismatches=None, max_indels=None, best_match=False,
   if max_indels > 0 and max_mismatches > 0 and not best_match:   # best match takes both as ceilings
     raise ValueError('max_indels and max_mismatches are mutually exclusive (except with best_match, '
                      'where both are ceilings).')
-  if max_indels > 0 and counts_only:
-    raise ValueError('max_indels and counts_only are not yet supported together.')
   if counts_only and best_match:
     raise ValueError('counts_only is not supported with best_match.')
 
@@ -465,7 +463,7 @@ class Matcher:
         continue
       unsearchable.append((qid, seq, reason, len(searchable)))
     if unsearchable:
-      fate = 'have no rows in the counts' if self.counts_only else 'are reported as misses'
+      fate = 'are counted as 0' if self.counts_only else 'are reported as misses'
       print(f'Warning: {len(unsearchable)} query(s) cannot be searched and {fate}:')
       for qid, seq, reason, _ in unsearchable[:10]:
         print(f'  {qid} ({seq!r}) {reason}')
@@ -491,7 +489,11 @@ class Matcher:
     if not self.unsearchable:
       return df
     is_indels = self.max_indels > 0 and not self.best_match
-    misses = self._miss_rows([(q, s) for q, s, _, _ in self.unsearchable], is_indels)
+    if self.counts_only:   # a count of 0, as for a searched query with no hits
+      misses = pl.DataFrame([(q, s, None, 0) for q, s, _, _ in self.unsearchable],
+                            schema=self._count_schema(), orient='row')
+    else:
+      misses = self._miss_rows([(q, s) for q, s, _, _ in self.unsearchable], is_indels)
     if self.best_match:
       misses = best_match_layout(misses)
     if self.short_targets:
@@ -544,7 +546,7 @@ class Matcher:
     start = time.perf_counter()
 
     if self.counts_only:
-      return self._finish(self._report(self._count(), start))
+      return self._finish(self._report(self._add_unsearchable_misses(self._count()), start))
 
     if self.query:
       linear_df = self.best_match_search() if self.best_match else self._search()
@@ -587,6 +589,8 @@ class Matcher:
       parts.append(f'{len(self.unsearchable):,} set aside')
     if self.best_match:
       mode = self._best_match_mode()
+    elif self.counts_only and self.max_indels:
+      mode = f'counts up to {_count(self.max_indels, "indel")}'
     elif self.counts_only:
       mode = f'counts up to {_count(self.max_mismatches, "mismatch", "mismatches")}'
     elif self.max_indels:
@@ -685,17 +689,24 @@ class Matcher:
       df = df.with_columns(pl.col('Matched Sequence', 'Indel Positions').cast(pl.Utf8))
     return df
 
+  def _count_schema(self):
+    """Counts columns; the level is named after the search, Mismatches or Indels."""
+    level = 'Indels' if self.max_indels > 0 else 'Mismatches'
+    return {'Query ID': pl.Utf8, 'Query Sequence': pl.Utf8, level: pl.Int64, 'Count': pl.UInt64}
+
   def _count(self):
-    """Hits per (peptide, mismatch level), each peptide counted at its own k. One row per
-    level with a hit; memory is O(unique queries), independent of the number of hits."""
-    schema = {'Query ID': pl.Utf8, 'Query Sequence': pl.Utf8, 'Mismatches': pl.Int64, 'Count': pl.UInt64}
+    """Hits per (peptide, mismatch or indel level), each peptide counted at its own k: one row
+    per level with a hit, or one row with no level and Count 0 for a peptide with none. The
+    counts come from the search's own matching, so they equal the rows the search returns per
+    level; memory is O(unique queries), independent of the number of hits."""
+    schema = self._count_schema()
     if not self.query:   # counts are kept only for linear peptides
       return pl.DataFrame(schema=schema)
-    edits = self.max_mismatches
+    is_indels = self.max_indels > 0
+    edits = self.max_indels if is_indels else self.max_mismatches
     self._recall_warning(edits)
-    paths, slots = self._slots(self.query, edits, action='Counting')
-    qid, qseq, mm, count = rs_match_counts(paths, self.query, edits, slots)
-    return pl.DataFrame({'Query ID': qid, 'Query Sequence': qseq, 'Mismatches': mm, 'Count': count}, schema=schema)
+    paths, slots = self._slots(self.query, edits, action='Counting', is_indels=is_indels)
+    return pl.DataFrame(rs_match_counts(paths, self.query, edits, slots, is_indels), schema=schema, orient='col')
 
   def _short_target_search(self):
     """Hits where a proteome entry shorter than the query lies inside it, within the same

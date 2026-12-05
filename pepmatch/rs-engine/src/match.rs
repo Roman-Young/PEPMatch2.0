@@ -823,30 +823,21 @@ fn extend_bidirectional<'b>(
     &buf.windows
 }
 
-/// Dedup is by (protein, start, end), i.e. (protein, start, matched), because different seeds
-/// reach the same alignment. Rows come out in (protein, start, end) order, not seed order: the
-/// seeds are the rarest tiles, so seed order -- and best match's pick among full ties -- would
-/// change with the proteome's k-mer counts. The `mismatches` field carries the indel count
-/// here, reusing the column, and `mutated` the Indel Positions text (left empty without
-/// `with_positions`, for the short-target pass, which labels its hits itself).
-fn indel_search_peptide(
-    query_id: &str,
-    peptide: &str,
-    indels_allowed: usize,
-    index: &PepIndex,
-    with_positions: bool,
-) -> Vec<HitRecord> {
-    let pep_bytes = peptide.as_bytes();
-    let peptide_len = pep_bytes.len();
+/// Calls `on_hit(protein number, protein, start, end)` once for every distinct indel
+/// alignment of `peptide` within `indels_allowed`, the protein window being `protein[start..end]`.
+/// The one core of the indel search and its counts, so the two cannot disagree. Dedup is by
+/// (protein, start, end), i.e. (protein, start, matched), because different seeds reach the
+/// same alignment. A peptide shorter than k has no seeds and no hits.
+fn for_each_indel_hit<F>(pep_bytes: &[u8], indels_allowed: usize, index: &PepIndex, mut on_hit: F)
+where
+    F: FnMut(usize, &[u8], usize, usize),
+{
     let k = index.k;
-
-    if peptide_len < k {
-        return vec![miss_record(query_id, peptide)];
+    if pep_bytes.len() < k {
+        return;
     }
-
     let seeds = pigeonhole_seeds(pep_bytes, k, indels_allowed, index);
     let mut seen: HashSet<(usize, usize, usize)> = HashSet::new();
-    let mut records: Vec<HitRecord> = Vec::new();
     let mut buf = ExtendBuffers::default();
 
     for (seed_bytes, q_seed_start) in &seeds {
@@ -869,25 +860,42 @@ fn indel_search_peptide(
                 for &(true_start, end) in
                     extend_bidirectional(pep_bytes, *q_seed_start, local_p_idx, protein, k, indels_allowed, &mut buf)
                 {
-                    if !seen.insert((prot_num, true_start, end)) {
-                        continue;
+                    if seen.insert((prot_num, true_start, end)) {
+                        on_hit(prot_num, protein, true_start, end);
                     }
-                    let matched = &protein[true_start..end];
-                    records.push(HitRecord {
-                        query_id: query_id.to_string(),
-                        query_seq: peptide.to_string(),
-                        matched: Some(String::from_utf8_lossy(matched).into_owned()),
-                        protein_num: Some(prot_num as u32),
-                        mismatches: Some(matched.len().abs_diff(peptide_len) as i64),
-                        mutated: if with_positions { indel_positions(pep_bytes, matched) } else { String::new() },
-                        idx_start: Some((true_start + 1) as i64),
-                        idx_end: Some(end as i64),
-                    });
                 }
             }
         }
     }
+}
 
+/// Rows come out in (protein, start, end) order, not seed order: the seeds are the rarest
+/// tiles, so seed order -- and best match's pick among full ties -- would change with the
+/// proteome's k-mer counts. The `mismatches` field carries the indel count here, reusing the
+/// column, and `mutated` the Indel Positions text (left empty without `with_positions`, for
+/// the short-target pass, which labels its hits itself).
+fn indel_search_peptide(
+    query_id: &str,
+    peptide: &str,
+    indels_allowed: usize,
+    index: &PepIndex,
+    with_positions: bool,
+) -> Vec<HitRecord> {
+    let pep_bytes = peptide.as_bytes();
+    let mut records: Vec<HitRecord> = Vec::new();
+    for_each_indel_hit(pep_bytes, indels_allowed, index, |prot_num, protein, true_start, end| {
+        let matched = &protein[true_start..end];
+        records.push(HitRecord {
+            query_id: query_id.to_string(),
+            query_seq: peptide.to_string(),
+            matched: Some(String::from_utf8_lossy(matched).into_owned()),
+            protein_num: Some(prot_num as u32),
+            mismatches: Some(matched.len().abs_diff(pep_bytes.len()) as i64),
+            mutated: if with_positions { indel_positions(pep_bytes, matched) } else { String::new() },
+            idx_start: Some((true_start + 1) as i64),
+            idx_end: Some(end as i64),
+        });
+    });
     if records.is_empty() {
         vec![miss_record(query_id, peptide)]
     } else {
@@ -1103,9 +1111,11 @@ pub(crate) fn run(
     })
 }
 
-// ── Counts-only path: same matching, tallies per mismatch level instead of materializing
+// ── Counts-only path: same matching, tallies per edit level instead of materializing
 // hits, so memory scales with queries rather than hits. ──
-pub(crate) type CountColumns = (Vec<String>, Vec<String>, Vec<i64>, Vec<u64>);
+/// (Query ID, Query Sequence, level, Count): the level is the mismatch or indel count, or None
+/// on the one row of a peptide with no hits, whose Count is 0.
+pub(crate) type CountColumns = (Vec<String>, Vec<String>, Vec<Option<i64>>, Vec<u64>);
 
 /// Tally accepted matches per mismatch level for one peptide: the same search as
 /// mismatch_match, through the same core, without building any per-hit row.
@@ -1115,14 +1125,31 @@ fn mismatch_count(peptide: &str, k: usize, max_mismatches: usize, index: &PepInd
     });
 }
 
-fn count_peptide(query_id: &str, peptide: &str, k: usize, max_mismatches: usize, index: &PepIndex) -> Vec<(String, String, i64, u64)> {
-    let mut counts = vec![0u64; max_mismatches + 1];
-    mismatch_count(peptide, k, max_mismatches, index, &mut counts);
-    let mut out = Vec::new();
-    for (mm, &c) in counts.iter().enumerate() {
-        if c > 0 {
-            out.push((query_id.to_string(), peptide.to_string(), mm as i64, c));
-        }
+/// Tally indel hits per indel level for one peptide, through the indel search's own core.
+fn indel_count(peptide: &str, indels_allowed: usize, index: &PepIndex, counts: &mut [u64]) {
+    let len = peptide.len();
+    for_each_indel_hit(peptide.as_bytes(), indels_allowed, index, |_, _, start, end| {
+        counts[(end - start).abs_diff(len)] += 1;
+    });
+}
+
+type CountRow = (String, String, Option<i64>, u64);
+
+fn count_peptide(query_id: &str, peptide: &str, edits: usize, indels: bool, index: &PepIndex) -> Vec<CountRow> {
+    let mut counts = vec![0u64; edits + 1];
+    if indels {
+        indel_count(peptide, edits, index, &mut counts);
+    } else {
+        mismatch_count(peptide, index.k, edits, index, &mut counts);
+    }
+    let mut out: Vec<CountRow> = counts
+        .iter()
+        .enumerate()
+        .filter(|&(_, &c)| c > 0)
+        .map(|(level, &c)| (query_id.to_string(), peptide.to_string(), Some(level as i64), c))
+        .collect();
+    if out.is_empty() {
+        out.push((query_id.to_string(), peptide.to_string(), None, 0));
     }
     out
 }
@@ -1130,15 +1157,15 @@ fn count_peptide(query_id: &str, peptide: &str, k: usize, max_mismatches: usize,
 pub(crate) fn run_counts(
     pepidx_paths: Vec<String>,
     peptides: Vec<(String, String)>,
-    max_mismatches: usize,
+    edits: usize,
+    indels: bool,
     slots: Option<Vec<u8>>,
 ) -> Result<CountColumns, String> {
     check_slots(&pepidx_paths, peptides.len(), &slots)?;
     let indexes = open_all(&pepidx_paths);
-    let rows: Vec<(String, String, i64, u64)> = in_query_order(peptides.len(), &slots, |i| {
+    let rows: Vec<CountRow> = in_query_order(peptides.len(), &slots, |i| {
         let (query_id, peptide) = &peptides[i];
-        let index = &indexes[slot_of(&slots, i) as usize];
-        count_peptide(query_id, peptide, index.k, max_mismatches, index)
+        count_peptide(query_id, peptide, edits, indels, &indexes[slot_of(&slots, i) as usize])
     })
     .into_iter()
     .flatten()
