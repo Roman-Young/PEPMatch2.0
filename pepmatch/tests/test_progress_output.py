@@ -127,7 +127,6 @@ def test_a_later_best_match_round_builds_its_index_when_it_gets_there(fasta, tmp
   search(fasta, tmp_path, ['CCCCCCCCC'], best_match=True)
   out = capsys.readouterr().out
   assert re.search(r'\n  k=[234]: building\.\.\. done in [\d.]+ s\n', out)
-  assert 'No preprocessed file found' not in out
 
 
 def test_counts_neither_builds_for_nor_counts_epitopes(fasta, tmp_path, capsys):
@@ -165,3 +164,20 @@ def test_no_fasta_is_read_when_no_index_is_needed(fasta, tmp_path, capsys, monke
   monkeypatch.setattr(preprocessor_module, '_fasta_counts', unexpected)
   search(fasta, tmp_path, ['AB CD'])
   assert 'Indexes:  none needed\n' in capsys.readouterr().out
+
+
+def test_search_time_leaves_out_indexes_built_between_best_match_rounds(fasta, tmp_path, capsys, monkeypatch):
+  real_build = preprocessor_module.build_index
+  def slow_build(fasta, k, path):
+    time.sleep(0.4)
+    real_build(fasta, k, path)
+  monkeypatch.setattr(preprocessor_module, 'build_index', slow_build)
+  search(fasta, tmp_path, ['CCCCCCCCC'], best_match=True)   # builds k = 4, 3, 2 between rounds
+  out = capsys.readouterr().out
+  assert len(re.findall(r'\n  k=\d: building', out)) >= 2
+  assert float(re.search(r'\nSearch done in ([\d.]+) s', out).group(1)) < 0.4
+
+
+def test_a_count_with_nothing_countable_says_so(fasta, tmp_path, capsys):
+  search(fasta, tmp_path, ['M5, K6, T7'], counts_only=True)
+  assert re.search(r'\nCount done in [\d.]+ s: no linear peptides to count\n', capsys.readouterr().out)

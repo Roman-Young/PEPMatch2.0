@@ -337,7 +337,7 @@ def test_indel_reuses_an_existing_table(tmp_path, capsys):
                preprocessed_files_path=str(tmp_path), output_format='dataframe').match()
   out = capsys.readouterr().out
   assert '(k=5,' in out
-  assert 'No preprocessed file' not in out
+  assert 'building...' not in out
   assert 'NALVETRFC' in df['Matched Sequence'].to_list()
 
 

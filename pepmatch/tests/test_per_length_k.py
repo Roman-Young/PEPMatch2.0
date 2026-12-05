@@ -173,7 +173,7 @@ def test_the_benchmark_hook_builds_every_index_its_search_reads(tmp_path, monkey
   bench.preprocess_proteome()
   capsys.readouterr()
   assert len(bench.search()) >= len(queries)
-  assert 'No preprocessed file' not in capsys.readouterr().out
+  assert 'building...' not in capsys.readouterr().out
 
 
 # ---------------------------------------------------------------------------

@@ -271,6 +271,7 @@ class Matcher:
     self.counts_only = counts_only
     self.short_targets = short_targets
     self._ready_indexes = {}
+    self._build_seconds = 0.0
     self.output_name = output_name or 'PEPMatch_results'
 
     self.query = self._parse_query(query)
@@ -478,7 +479,10 @@ class Matcher:
   def _report(self, df, start):
     """Say how long the search took and what it found, and pass `df` on. Queries are counted
     by position, as the table lists them: two records with the same ID and sequence are two."""
-    if self.counts_only:   # epitopes are not counted, so they are not among the queries
+    start += self._build_seconds   # indexes a best-match round built report their own time
+    if self.counts_only and not self.query and not self.unsearchable:
+      print(f'Count done in {elapsed(start)}: no linear peptides to count')
+    elif self.counts_only:   # epitopes are not counted, so they are not among the queries
       total = len(self.query) + len(self.unsearchable)
       key = [pl.col('Query ID').cast(pl.Utf8), pl.col('Query Sequence').cast(pl.Utf8)]
       counted = df.filter(pl.col('Count') > 0).select(*key, 'Count')
@@ -489,8 +493,8 @@ class Matcher:
     else:
       # Every query that found nothing has exactly one row with no Matched Sequence.
       total = len(self.query) + len(self.discontinuous_epitopes) + len(self.unsearchable)
-      misses = df['Matched Sequence'].null_count() if df.height else 0
-      hits = df.height - misses
+      misses = df['Matched Sequence'].null_count() if df.height else total
+      hits = df.height - df['Matched Sequence'].null_count() if df.height else 0
       print(f'Search done in {elapsed(start)}: {total - misses:,} of {total:,} queries matched, '
             f'{hits:,} hits')
     return df
@@ -731,7 +735,9 @@ class Matcher:
     Matcher: best match asks again every round, and an index in a read-only folder, which
     cannot keep its source record, would have its FASTA checksummed each time."""
     if k not in self._ready_indexes:
+      begun = time.perf_counter()
       self._ready_indexes[k] = ready_index(self.proteome_file, self._pepidx_path(k), k)
+      self._build_seconds += time.perf_counter() - begun   # reported on its own line, not as search
     return self._ready_indexes[k]
 
   def _positional_query(self):

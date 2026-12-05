@@ -52,7 +52,7 @@ def test_preprocess_leaves_nothing_for_any_search_to_build(tmp_path, capsys, opt
   assert built(tmp_path) == [2, 3, 4, 5] and len(paths) == 4
   capsys.readouterr()
   Matcher(str(queries), str(fasta), preprocessed_files_path=str(tmp_path), **options).match()
-  assert 'No preprocessed file' not in capsys.readouterr().out
+  assert 'building...' not in capsys.readouterr().out
   assert built(tmp_path) == [2, 3, 4, 5]
 
 
@@ -62,7 +62,7 @@ def test_preprocess_leaves_nothing_for_an_indel_search_to_build(tmp_path, capsys
   Preprocessor(str(fasta), preprocessed_files_path=str(tmp_path)).preprocess()
   capsys.readouterr()
   Matcher(QUERIES[:-1], str(fasta), max_indels=indels, preprocessed_files_path=str(tmp_path)).match()
-  assert 'No preprocessed file' not in capsys.readouterr().out
+  assert 'building...' not in capsys.readouterr().out
   assert built(tmp_path) == [2, 3, 4, 5]
 
 
@@ -85,7 +85,7 @@ def test_preprocess_keeps_indexes_that_are_already_current(tmp_path, capsys):
   capsys.readouterr()
   preprocessor.preprocess()
   out = capsys.readouterr().out
-  assert 'No preprocessed file' not in out and 'indexes ready' in out
+  assert 'building...' not in out and 'indexes ready' in out
   assert before == {p.name: p.stat().st_mtime_ns for p in tmp_path.glob('*.pepidx')}
 
 
@@ -116,7 +116,7 @@ def test_cli_preprocess_takes_only_the_proteome(tmp_path, monkeypatch, capsys):
   monkeypatch.setattr(sys, 'argv', ['pepmatch-match', '-q', str(queries), '-p', str(fasta), '-m', '2',
                                     '-P', str(tmp_path), '-n', 'named', '-o', str(tmp_path / 'out')])
   run_matcher()
-  assert 'No preprocessed file' not in capsys.readouterr().out
+  assert 'building...' not in capsys.readouterr().out
   assert len(list(tmp_path.glob('*.pepidx'))) == 4
 
 
