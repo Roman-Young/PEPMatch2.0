@@ -225,7 +225,7 @@ def test_best_match_names_the_queries_with_no_match_by_their_own_ids(fasta, tmp_
 def test_a_ceiling_ends_the_rounds_without_an_empty_one(fasta, tmp_path, capsys):
   best(fasta, tmp_path, ['MKTAYIAKQRQ', 'MKTAYIAKQRE'], max_mismatches=0)
   out = capsys.readouterr().out
-  assert '  -> round 1: 1 of 2 matched, 1 with no match, 0 left\n' in out and 'round 2' not in out
+  assert '  -> round 1: 1 of 2 matched, 1 ended with no match, 0 left\n' in out and 'round 2' not in out
   assert '1 query had no exact match: 2\n' in out
 
 

@@ -118,9 +118,9 @@ FWD = ('forward', None)
 
 def assert_skipped(out):
   """The reverse search did not run, and the terminal says why."""
-  assert 'aa, shorter than the longest query) inside the queries' not in out
-  assert re.search(r'\nNo entries of db are 5\+ aa and shorter than the longest query \(\d+ aa\), '
-                   r'so none is searched inside the queries\n', out)
+  assert 'in reverse:' not in out
+  assert re.search(r'\nReverse search skipped: (db has no entry of 5-\d+ aa \(5\+ aa, shorter than the longest query\)'
+                   r'|the longest query is \d aa, and an entry must be 5\+ aa and shorter than it)\n', out)
 
 
 def rev(start, end):
@@ -150,7 +150,7 @@ def test_entries_below_the_floor_are_not_searched_in_reverse(tmp_path, capsys, t
 
 def test_the_progress_line_names_the_floor(tmp_path, capsys):
   search(tmp_path, {'T': QUERY[2:12]})
-  assert 'Searching 1 entry of db (5+ aa, shorter than the longest query) inside the queries (k=5, max_mismatches=0)...' \
+  assert 'Searching in reverse: 1 entry of db (5+ aa, shorter than the longest query) inside the queries (k=5, max_mismatches=0)...' \
     in capsys.readouterr().out
 
 
@@ -401,14 +401,17 @@ def test_best_match_and_counts_have_no_direction_columns(tmp_path, kwargs):
 def test_best_match_does_not_search_in_reverse(tmp_path, capsys):
   df = search(tmp_path, {'T': QUERY[2:12]}, best_match=True)
   assert not {'Direction', 'Query Span'} & set(df.columns) and df['Mutation Type'].to_list() == ['no match']
-  assert 'inside the queries' not in capsys.readouterr().out
+  assert 'reverse' not in capsys.readouterr().out
 
 
 def test_counts_count_reverse_hits(tmp_path, capsys):
   df = search(tmp_path, {'T': QUERY[2:12]}, counts_only=True)
   assert df.select('Mismatches', 'Count', 'Forward', 'Reverse').rows() == [(0, 1, 0, 1)]
-  assert 'Counting 1 entry of db (5+ aa, shorter than the longest query) inside the queries (k=5, max_mismatches=0)...' \
-    in capsys.readouterr().out
+  out = capsys.readouterr().out
+  assert 'Counting in reverse: 1 entry of db (5+ aa, shorter than the longest query) inside the queries (k=5, max_mismatches=0)...' \
+    in out
+  # Its only hit is reverse: the query still counts as matched, and the hit as reverse.
+  assert re.search(r'\nCount done in [\d.]+ s: 1 of 1 queries matched, 1 hit \(0 forward, 1 reverse\)\n', out)
 
 
 def test_the_short_targets_option_is_gone(tmp_path):

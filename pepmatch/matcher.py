@@ -575,6 +575,8 @@ class Matcher:
       if self.reverses:
         linear_df = self._merge_short_targets(linear_df, self._short_target_search())
     linear_df = self._add_unsearchable_misses(linear_df)
+    if self.best_match and self._no_match[0]:   # right after the rounds, before any epitope line
+      self._say_no_match(*self._no_match)
 
     if self.discontinuous_epitopes and self.best_match:
       discontinuous_df = self._best_match_epitopes()
@@ -590,8 +592,6 @@ class Matcher:
       if self.reverses:   # epitopes are searched forward only; the columns keep the concat aligned
         discontinuous_df = self._as_forward(discontinuous_df, False)
 
-    if self.best_match and self._no_match[0]:
-      self._say_no_match(*self._no_match)
     if self.best_match and self._epitope_no_match[0]:
       self._say_epitope_no_match(*self._epitope_no_match)
 
@@ -634,7 +634,7 @@ class Matcher:
     """Say how long the search took and what it found, and pass `df` on. Queries are counted
     by position, as the table lists them: two records with the same ID and sequence are two."""
     start += self._build_seconds   # indexes a best-match round built report their own time
-    if self.counts_only and not self.query and not self.unsearchable:
+    if self.counts_only and not self.query and not self._unsearchable_rows():
       print(f'Count done in {elapsed(start)}: no linear peptides to count')
     elif self.counts_only:   # epitopes are not counted, so they are not among the queries
       total = len(self.query) + len(self._unsearchable_rows())
@@ -642,17 +642,20 @@ class Matcher:
       counted = df.filter(pl.col('Count') > 0).select(*key, 'Count')
       queries = pl.DataFrame(self.query, schema={'Query ID': pl.Utf8, 'Query Sequence': pl.Utf8}, orient='row')
       matched = queries.join(counted, on=['Query ID', 'Query Sequence'], how='semi').height
-      forward, reverse = (int(df[c].sum() or 0) if df.height else 0 for c in ('Forward', 'Reverse'))
+      split = ''
+      if self.query:   # the reverse search ran (set-aside queries alone are not searched)
+        forward, reverse = (int(df[c].sum() or 0) for c in ('Forward', 'Reverse'))
+        split = f' ({forward:,} forward, {reverse:,} reverse)'
       print(f'Count done in {elapsed(start)}: {matched:,} of {total:,} queries matched, '
-            f'{_count(int(counted["Count"].sum() or 0), "hit")} ({forward:,} forward, {reverse:,} reverse)')
+            f'{_count(int(counted["Count"].sum() or 0), "hit")}{split}')
     else:
       # Every query that found nothing has exactly one row with no Matched Sequence.
       total = len(self.query) + len(self.discontinuous_epitopes) + len(self.unsearchable)
       misses = df['Matched Sequence'].null_count() if df.height else total
       hits = df.height - df['Matched Sequence'].null_count() if df.height else 0
       split = ''
-      if self.reverses:   # every hit row is forward or reverse
-        reverse = int((df['Direction'] == 'reverse').sum()) if 'Direction' in df.columns else 0
+      if self.reverses and self.query and 'Direction' in df.columns:   # the reverse search ran: every hit is one or the other
+        reverse = int(df['Direction'].cast(pl.Utf8).eq('reverse').sum())
         split = f' ({hits - reverse:,} forward, {reverse:,} reverse)'
       print(f'Search done in {elapsed(start)}: {total - misses:,} of {total:,} queries matched, '
             f'{_count(hits, "hit")}{split}')
@@ -821,8 +824,12 @@ class Matcher:
     # entries crosses into Python.
     lengths = rs_short_lengths(pepidx_path, MIN_TARGET_LEN, longest)
     if not lengths:
-      print(f"No entries of {self.proteome_name} are {MIN_TARGET_LEN}+ aa and shorter than the longest query "
-            f"({longest} aa), so none is searched inside the queries")
+      if longest <= MIN_TARGET_LEN:
+        why = f"the longest query is {longest} aa, and an entry must be {MIN_TARGET_LEN}+ aa and shorter than it"
+      else:
+        why = (f"{self.proteome_name} has no entry of {MIN_TARGET_LEN}-{longest - 1} aa "
+               f"({MIN_TARGET_LEN}+ aa, shorter than the longest query)")
+      print(f"Reverse search skipped: {why}")
       return None
     # A query can hold only entries shorter than itself.
     shortest = lengths[0][0]
@@ -846,7 +853,7 @@ class Matcher:
         # protein number n + 1 is query searched[n]
         f.writelines(f'>{n + 1}\n{self.query[i][1]}\n' for n, i in enumerate(searched))
 
-      print(f"{action} {_count(sum(count for _, count in lengths), 'entry', 'entries')} of {self.proteome_name} "
+      print(f"{action} in reverse: {_count(sum(count for _, count in lengths), 'entry', 'entries')} of {self.proteome_name} "
             f"({MIN_TARGET_LEN}+ aa, shorter than the longest query) inside the queries "
             f"(k={','.join(str(k) for k, _, _ in groups)}, {'max_indels' if is_indels else 'max_mismatches'}={edits})...")
       for k, lo, hi in groups:
@@ -1065,7 +1072,7 @@ class Matcher:
       remaining = sum(len(peptides) for peptides in by_length.values())
       out_of_rounds = len(exhausted) - before_round
       print(f"  -> round {round_number + 1}: {len(matched):,} of {searched:,} matched"
-            + (f", {out_of_rounds:,} with no match" if out_of_rounds else "") + f", {remaining:,} left")
+            + (f", {out_of_rounds:,} ended with no match" if out_of_rounds else "") + f", {remaining:,} left")
       round_number += 1
     if past_guarantee:
       # A peptide of length L has L // 2 disjoint 2-mers, so up to L // 2 - 1 edits one of
