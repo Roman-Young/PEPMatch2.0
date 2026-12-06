@@ -15,6 +15,7 @@
 * **Blazing Fast**: Rust-powered search engine with automatic multi-core parallelization via Rayon. Search thousands of peptides against the entire human proteome in seconds.
 * **Unified Index Format**: Single `.pepidx` binary format stores sequences, metadata, and k-mer index in one memory-mapped file. Preprocess once, search repeatedly.
 * **Versatile Searching**: Exact matches, mismatch (substitution) searches, indel (insertion/deletion) matching, best match mode, and discontinuous epitope support.
+* **Short Targets**: Proteome entries shorter than the query, such as the epitopes of an epitope database, are found inside it automatically.
 * **Counts-Only Mode**: Get aggregate hit counts per peptide with `O(unique queries)` memory instead of `O(hits)` — built for massive query sets and dense reference matching.
 * **Simple API**: Two classes — `Preprocessor` and `Matcher` — handle everything.
 * **Flexible I/O**: Accepts queries from FASTA files, text files, or Python lists. Outputs to CSV, TSV, XLSX, JSON, or Polars DataFrame.
@@ -46,7 +47,7 @@ print(df)
 
 ### K-mer size
 
-There is no k to choose. Each query peptide is searched at its own k: `length // (mismatches + 1)`, between 2 and 5. That is the largest seed that still guarantees complete recall for its length and edit budget, capped at 5 because longer seeds do not make a search faster. A batch of mixed lengths is split by k, so a short peptide never slows down a long one, and the results come back in the order the queries were given.
+There is no k to choose. Each query peptide is searched at its own k: `length // (edits + 1)`, where edits is the mismatch or indel budget, between 2 and 5. That is the largest seed that still guarantees complete recall for its length and edit budget, capped at 5 because longer seeds do not make a search faster. A batch of mixed lengths is split by k, so a short peptide never slows down a long one, and the results come back in the order the queries were given.
 
 A proteome therefore needs at most four `.pepidx` indexes (k = 2, 3, 4 and 5), about 1.1 GB for the human proteome. `Matcher` builds the ones a search needs the first time and reuses them afterwards.
 
@@ -104,11 +105,11 @@ df = Matcher(
 ```
 Each indel hit is annotated in an **`Indel Positions`** column with the edit type, residue, and 1-based query position — e.g. `d: A[6]` (deletion of `A` at query position 6) or `i: X[6]` (insertion of `X` before query position 6); an exact match reports `[]`. In a repeat the exact position is ambiguous, so the inclusive range of all valid positions is reported, e.g. `d: A[2,4]`. When two edits fall at one site they are reported as a single chunk (`d: YA[2]`); when they fall apart they are reported separately (`d: C[3], d: E[5]`).
 
-Supports `max_indels=1` and `max_indels=2`; mutually exclusive with `max_mismatches`. At `max_indels=2` the search is **homogeneous** — a match may use two insertions or two deletions, but never one of each (a mixed pair is a substitution, which mismatch search already covers). The two edits need not be adjacent.
+Supports `max_indels=1` and `max_indels=2`; mutually exclusive with `max_mismatches` (except in best match, where both are ceilings). At `max_indels=2` the search is **homogeneous** — a match may use two insertions or two deletions, but never one of each (a mixed pair is a substitution, which mismatch search already covers). The two edits need not be adjacent. Each query's hits are listed by protein, then position.
 
 #### Best Match
 
-Finds the closest match for each peptide: it searches with a growing mismatch budget and stops at the first budget with a hit, so every peptide gets a row, even one with no exact match. No manual preprocessing required.
+Finds the closest match for each peptide: the one with the fewest edits, where a mismatch and an indel count the same. It searches in rounds of growing edit budgets (exact, then 1 edit, then 2, by mismatch and by indel search, then more mismatches) and stops, peptide by peptide, at the first round with a hit, so every peptide gets exactly one row. No manual preprocessing required.
 ```python
 df = Matcher(
   query='peptides.fasta',
@@ -116,10 +117,26 @@ df = Matcher(
   best_match=True
 ).match()
 ```
+`max_mismatches` and `max_indels` (`-m` and `-i`) are ceilings here, not budgets: best match is uncapped until you cap it. Indels go up to 2 at most.
+
+| Call | Mismatches | Indels |
+|---|---|---|
+| `best_match=True` (`-b`) | no limit | up to 2 |
+| `-b -m 2` | up to 2 | up to 2 |
+| `-b -i 1` | no limit | up to 1 |
+| `-b -m 0` | none | up to 2 |
+| `-b -i 0` | no limit | none |
+| `-b -m 0 -i 0` | none | none (exact only) |
+
+A best-match row has three columns where a mismatch search has `Mismatches` / `Mutated Positions` (an indel search `Indels` / `Indel Positions`): `Mutations` (the number of edits), `Mutation Type` (`exact`, `mismatch`, `insertion`, `deletion` or `no match`) and `Mutated Positions` (`[5, 7, 8]` for mismatches, `d: I[6]` for indels, as in Indel Searching). A peptide with nothing within the ceilings gets one row with empty match columns and `Mutation Type` `no match`, and the terminal names it: `1 query had no match within 2 mismatches / 2 indels: 7` (the first 10 IDs, then how many more). With no mismatch ceiling a peptide is searched up to its own length in mismatches; past `length // 2 - 1` edits a closer match can be missed, and a warning says how many peptides went that far.
+
+When several proteins hold a peptide's best match, the row comes from the one with the highest gene priority, then a canonical ID (no isoform suffix), a reviewed SwissProt entry, the lowest protein existence level, and not a fragment. A tie left after that goes to the row the search returns first (a mismatch hit before an equally close indel hit).
+
+Discontinuous epitopes get one row each too, by fewest mismatches only (their positions are fixed, so indels never apply), up to every residue unless `-m` caps it, with the same tie-breakers and their own no-match line.
 
 #### Discontinuous Epitope Searching
 
-Search for non-contiguous residues defined by their positions.
+Search for non-contiguous residues defined by their positions (1-based). Epitopes take mismatches only: `max_indels` cannot be combined with them, except in best match, which searches them by mismatches alone.
 ```python
 df = Matcher(
   query=[
@@ -148,7 +165,7 @@ df = Matcher(
 
 #### Counts-Only Mode
 
-For large query sets where you only need *how many* times each peptide matches — not the full per-hit table — set `counts_only=True`. PEPMatch tallies hits per `(peptide, mismatch level)` directly, without reconstructing matched sequences, pulling metadata, or building per-hit rows. Memory scales with the number of *unique queries*, not the number of hits, so it stays bounded even when matching is extremely dense (e.g. searching a proteome against itself).
+For large query sets where you only need *how many* times each peptide matches — not the full per-hit table — set `counts_only=True`. PEPMatch tallies hits per `(peptide, mismatch or indel level)` directly, without reconstructing matched sequences, pulling metadata, or building per-hit rows. Memory scales with the number of *unique queries*, not the number of hits, so it stays bounded even when matching is extremely dense (e.g. searching a proteome against itself).
 ```python
 df = Matcher(
   query='peptides.fasta',
@@ -157,7 +174,7 @@ df = Matcher(
   counts_only=True
 ).match()
 ```
-Returns columns `Query ID`, `Query Sequence`, `Mismatches` (`Indels` with `max_indels`), `Count`, `Forward`, and `Reverse`: one row per peptide per level that has at least one hit, where `Forward` counts hits that hold the whole peptide, `Reverse` counts proteome entries found inside it (see Short Targets), and `Count = Forward + Reverse`. These equal the rows the matching search returns per level and `Direction`. A peptide with no hit gets one row with an empty level and all counts 0. Discontinuous epitopes are not counted. Honors `output_format`; not supported with `best_match`.
+Returns columns `Query ID`, `Query Sequence`, `Mismatches` (`Indels` with `max_indels`), `Count`, `Forward`, and `Reverse`: one row per peptide per level that has at least one hit, where `Forward` counts hits that hold the whole peptide, `Reverse` counts proteome entries found inside it (see Short Targets), and `Count = Forward + Reverse`. These equal the rows the matching search returns per level and `Direction`. A peptide with no hit, or one set aside as unsearchable, gets one row with an empty level and all counts 0. Discontinuous epitopes are not counted. Honors `output_format`; not supported with `best_match`.
 
 #### Short Targets
 
@@ -179,6 +196,8 @@ Counts (`counts_only`) include the reverse hits in their `Reverse` column. The r
 * **FASTA file**: `.fasta`, `.fas`, `.fa`, `.fna`, `.ffn`, `.faa`, `.mpfa`, `.frn`
 * **Text file**: `.txt` with one peptide per line
 
+A query that cannot be searched is set aside, not dropped: it is empty or contains whitespace, contains `>` (a FASTA header in a `.txt` file), contains a non-ASCII character (in a list or a text file), or is an epitope with a position below 1. The terminal lists the first 10 with the reason, and each still gets its row in query order: a no-match row in a search, a count of 0 in counts (an epitope is not counted either way).
+
 **CLI:**
 ```bash
 pepmatch-match -q peptides.fasta -p human.fasta -m 0
@@ -188,14 +207,28 @@ pepmatch-match -q peptides.fasta -p human.fasta -m 0
 
 * `-q`, `--query` (Required): Path to the query file.
 * `-p`, `--proteome_file` (Required): Path to the proteome FASTA file.
-* `-m`, `--max_mismatches`: Maximum mismatches allowed (default: 0).
-* `-i`, `--max_indels`: Maximum indels allowed (default: 0). Supports 1 or 2, and mutually exclusive with `-m`. At 2, a match uses two insertions or two deletions, never one of each.
+* `-m`, `--max_mismatches`: Maximum mismatches allowed (default: 0). With `-b`, the most mismatches best match may use (default: no limit).
+* `-i`, `--max_indels`: Maximum indels allowed (default: 0). Supports 1 or 2, and mutually exclusive with `-m` except with `-b`. At 2, a match uses two insertions or two deletions, never one of each. With `-b`, the most indels best match may use (default: 2).
 * `-P`, `--preprocessed_files_path`: Directory containing preprocessed files.
-* `-b`, `--best_match`: Enable best match mode.
+* `-b`, `--best_match`: Enable best match mode. Exact only is `-b -m 0 -i 0`.
 * `-f`, `--output_format`: Output format — `csv`, `tsv`, `xlsx`, `json` (default: `csv`).
 * `-o`, `--output_name`: Output file name (without extension).
 * `-v`, `--sequence_version`: Disable sequence versioning on protein IDs.
 * `-n`, `--proteome_name`: Name of the preprocessed index, if it was built with a custom `--proteome_name` (default: the proteome file's name).
+
+### Terminal Output
+
+A search says what it is doing as it goes. The Quick Start queries with `max_mismatches=1`:
+```
+Queries:  3 peptides (9-11 aa), up to 1 mismatch
+Proteome: human (human.fasta), 81,837 proteins, 29,703,862 residues
+Indexes:  need k=4,5; found all
+Searching 2 peptides against human (k=4, max_mismatches=1)...
+Searching 1 peptide against human (k=5, max_mismatches=1)...
+Searching in reverse: 171 entries of human (5+ aa, shorter than the longest query) inside the queries (k=2,3,4,5, max_mismatches=1)...
+Search done in 0.0 s: 1 of 3 queries matched, 2 hits (2 forward, 0 reverse)
+```
+The `Indexes:` line names the k-mer indexes the search needs and builds any that are missing, each with its time. `Searching in reverse` is the Short Targets search; when no entry qualifies, a `Reverse search skipped:` line says why. The last line splits the hits by `Direction`. Counts print the same lines with `Counting` and `Count done`. Best match prints one line per round, such as `  -> round 2: 0 of 2 matched, 2 left`, adding how many peptides ended with no match when a round is their last.
 
 ### Output Formats
 
@@ -224,6 +257,19 @@ Benchmarked searching ~2,000 peptides against the human proteome (~200,000 prote
 | 1 mismatch | ~1.5s |
 | 2 mismatches | ~1.9s |
 | 3 mismatches | ~3.7s |
+
+### Changes From Earlier Versions
+
+Scripts written for an earlier PEPMatch may need these changes:
+
+* **No `k` option.** `k` is gone from `Matcher`, and `-k` from both commands; each peptide is searched at its own k (see K-mer size). `Preprocessor(...).preprocess()` with no argument builds all four indexes.
+* **Short targets are always searched, from 5 residues.** Exact, mismatch and indel searches now also report proteome entries shorter than the query that lie inside it. `short_targets` / `-s` is gone (passing it is an error). **Entries of 4 residues or fewer are skipped.**
+* **Two new columns** after `Index end` in exact, mismatch and indel searches: `Direction` and `Query Span`. Code that reads columns by position needs updating.
+* **Best match searches indels and takes ceilings.** `-b` now also tries up to 2 indels. `-m` and `-i` cap it (`-m` used to be ignored with `-b`, and `-i` refused). `-b -m 0` therefore means no mismatches, indels only, which is much slower than an exact search (about 29 s against 1.6 s for 100k human peptides); exact only is `-b -m 0 -i 0`.
+* **Best match has new columns**: `Mutations`, `Mutation Type` and `Mutated Positions` replace `Mismatches` / `Mutated Positions`, and a peptide with no match gets a `no match` row. CSV parsers expecting the old header need updating.
+* **Indel search order**: each query's hits are now listed by protein, then position (the same rows as before).
+* **Counts** take `max_indels` (level column `Indels`), give a peptide with no hit a row with Count 0, and split `Count` into `Forward` and `Reverse`.
+* **Unsearchable queries** (empty, whitespace, `>` in a text file, non-ASCII in a list or text file, an epitope position below 1) are set aside with a warning and reported as misses.
 
 ### Citation
 

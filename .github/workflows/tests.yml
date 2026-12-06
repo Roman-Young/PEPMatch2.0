@@ -74,6 +74,10 @@ jobs:
             test-file: pepmatch/tests/test_best_match_indels.py
           - name: Best Match Epitopes
             test-file: pepmatch/tests/test_best_match_epitopes.py
+          - name: README Examples
+            test-file: pepmatch/tests/test_readme_examples.py
+          - name: CI Matrix
+            test-file: pepmatch/tests/test_ci_matrix.py
 
     steps:
     - name: Checkout Code
