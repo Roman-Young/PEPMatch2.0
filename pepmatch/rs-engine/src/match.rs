@@ -12,8 +12,25 @@ use std::fs::File;
 const PROTEIN_INDEX_MULTIPLIER: u64 = 100_000_000;
 const HEADER_SIZE: usize = 8 + 1 + 4 + 8 + 8 + 8 + 8;
 
-struct PepIndex {
-    mmap: Mmap,
+/// An index's bytes: a file mapped into memory, or (the reverse search's index of the queries)
+/// a buffer built in memory. Either reads as one byte slice.
+enum IndexBytes {
+    Mapped(Mmap),
+    Owned(Vec<u8>),
+}
+
+impl std::ops::Deref for IndexBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            IndexBytes::Mapped(m) => m,
+            IndexBytes::Owned(v) => v,
+        }
+    }
+}
+
+pub(crate) struct PepIndex {
+    mmap: IndexBytes,
     k: usize,
     num_proteins: usize,
     seq_offset: usize,
@@ -34,7 +51,16 @@ impl PepIndex {
     fn open(path: &str) -> Self {
         let file = File::open(path).expect("Cannot open .pepidx file");
         let mmap = unsafe { Mmap::map(&file).expect("Cannot mmap file") };
+        Self::from_bytes(IndexBytes::Mapped(mmap))
+    }
 
+    /// An index of `sequences` at k-mer size `k`, built in memory (preprocess::pepidx_bytes):
+    /// protein n + 1 is sequences[n].
+    pub(crate) fn in_memory(sequences: &[String], k: usize) -> Self {
+        Self::from_bytes(IndexBytes::Owned(crate::preprocess::pepidx_bytes(sequences, k)))
+    }
+
+    fn from_bytes(mmap: IndexBytes) -> Self {
         let mut pos = 8;
         let k = mmap[pos] as usize;
         pos += 1;
@@ -1143,7 +1169,7 @@ pub(crate) type ShortCountColumns = (Vec<u32>, Vec<i64>, Vec<u64>, u64, Vec<usiz
 
 pub(crate) fn run_short_target_counts(
     proteome_path: &str,
-    queries_path: &str,
+    queries: &PepIndex,
     min_len: usize,
     max_len: usize,
     edits: usize,
@@ -1153,8 +1179,7 @@ pub(crate) fn run_short_target_counts(
     use std::collections::BTreeSet;
     use std::sync::atomic::{AtomicU64, Ordering};
     let proteome = PepIndex::open(proteome_path);
-    let queries = PepIndex::open(queries_path);
-    let q_len: Vec<usize> = (1..=queries.num_proteins).map(|n| protein_len(&queries, n)).collect();
+    let q_len: Vec<usize> = (1..=queries.num_proteins).map(|n| protein_len(queries, n)).collect();
     let width = edits + 1;
     let tally: Vec<AtomicU64> = (0..q_len.len() * width).map(|_| AtomicU64::new(0)).collect();
     let chance = AtomicU64::new(0);
@@ -1165,9 +1190,9 @@ pub(crate) fn run_short_target_counts(
             let entry = String::from_utf8_lossy(&proteome.mmap[proteome.seq_offset + base..proteome.seq_offset + end]);
             let entry_len = entry.chars().count();
             let records = if indels {
-                indel_search_peptide("", &entry, edits, &queries, false)
+                indel_search_peptide("", &entry, edits, queries, false)
             } else {
-                search_peptide("", &entry, queries.k, edits, &queries)
+                search_peptide("", &entry, queries.k, edits, queries)
             };
             for r in records {
                 let (Some(q), Some(n), Some(start), Some(stop)) = (r.protein_num, r.mismatches, r.idx_start, r.idx_end) else {
@@ -1230,21 +1255,20 @@ pub(crate) type ShortHitColumns =
     (Vec<u32>, Vec<String>, Vec<String>, Vec<u32>, Vec<i64>, Vec<i64>, Vec<i64>, Vec<String>);
 
 /// The reversed half of the short-target search: every protein of `proteome_path` with
-/// `min_len <= length < max_len` is searched, as a peptide, against `queries_path` (an index of
-/// the user's queries) by the same per-peptide search the forward pass runs -- search_peptide or
+/// `min_len <= length < max_len` is searched, as a peptide, against `queries` (an index of
+/// the user's queries, built in memory: PepIndex::in_memory) by the same per-peptide search the forward pass runs -- search_peptide or
 /// indel_search_peptide, at the queries index's own k. Only hits are returned: the entries
 /// stay in the mmap and misses never leave Rust, so the cost follows the hits, not the
 /// (possibly million-entry) proteome. Rows come out in protein order.
 pub(crate) fn run_short_target_match(
     proteome_path: &str,
-    queries_path: &str,
+    queries: &PepIndex,
     min_len: usize,
     max_len: usize,
     edits: usize,
     indels: bool,
 ) -> ShortHitColumns {
     let proteome = PepIndex::open(proteome_path);
-    let queries = PepIndex::open(queries_path);
     let ranges = short_protein_ranges(&proteome, min_len, max_len);
     let hits: Vec<(u32, HitRecord, String)> = ranges
         .par_iter()
@@ -1252,9 +1276,9 @@ pub(crate) fn run_short_target_match(
             // Same conversion the entries took through rs_short_proteins before this function.
             let entry = String::from_utf8_lossy(&proteome.mmap[proteome.seq_offset + base..proteome.seq_offset + end]);
             let records = if indels {
-                indel_search_peptide("", &entry, edits, &queries, false)
+                indel_search_peptide("", &entry, edits, queries, false)
             } else {
-                search_peptide("", &entry, queries.k, edits, &queries)
+                search_peptide("", &entry, queries.k, edits, queries)
             };
             // A hit record fills every field; only miss records leave them None.
             records

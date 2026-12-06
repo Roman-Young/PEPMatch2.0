@@ -1,12 +1,14 @@
 """rs_short_target_match against the composite it replaced: read the entries out with
-rs_short_proteins, search them through rs_match / rs_indel_match against the queries index,
-and drop the misses. Same entries, same per-peptide search, so the hits must be the same rows;
-only where the entries and the misses live differs. Exact search emits an entry's hits in hash
-order, so rows are compared as sorted lists."""
+rs_short_proteins, search them through rs_match / rs_indel_match against a queries index built
+on disk from a FASTA, and drop the misses. The fused search runs on the queries index built in
+memory (rs_queries_index), so this also checks that index against the file one. Same entries,
+same per-peptide search, so the hits must be the same rows; only where the entries, the misses
+and the queries index live differs. Exact search emits an entry's hits in hash order, so rows
+are compared as sorted lists."""
 import random
 import pytest
 from pepmatch._rs import (rs_preprocess, rs_short_proteins, rs_short_lengths, rs_short_target_match,
-                          rs_short_target_counts, rs_match, rs_indel_match)
+                          rs_short_target_counts, rs_match, rs_indel_match, rs_queries_index)
 from pepmatch.matcher import format_indel_positions
 
 AMINO_ACIDS = 'ACDEFGHIKLMNPQRSTVWY'
@@ -96,11 +98,12 @@ def test_fused_search_returns_the_composite_hits(tmp_path, mode, seed):
   # it, an empty one, and floors above the entries' minimum.
   ranges = [(2, longest), (2, min(split, longest)), (split, longest), (5, 9), (1, 3), (10, 10), (8, longest)]
   total = 0
-  for k in (2, 3, 4):
+  for k in (2, 3, 4, 5):
     queries_idx = str(tmp_path / f'queries_{k}mers.pepidx')
     rs_preprocess(str(queries_fa), k, queries_idx)
+    in_memory = rs_queries_index(queries, k)
     for lo, hi in ranges:
-      fused = rs_short_target_match(proteome_idx, queries_idx, lo, hi, edits, indels)
+      fused = rs_short_target_match(proteome_idx, in_memory, lo, hi, edits, indels)
       got = sorted(zip(*fused[:7]))
       assert got == _reference(proteome_idx, queries_idx, lo, hi, k, edits, indels), (k, lo, hi)
       # The positions column: numbered along the query, as the Python it replaced wrote it.
@@ -117,9 +120,8 @@ def test_fused_search_reports_rows_in_entry_order(tmp_path):
   _write(tmp_path / 'p.fasta', entries)
   _write(tmp_path / 'q.fasta', queries)
   rs_preprocess(str(tmp_path / 'p.fasta'), 2, str(tmp_path / 'p.pepidx'))
-  rs_preprocess(str(tmp_path / 'q.fasta'), 2, str(tmp_path / 'q.pepidx'))
   nums, seqs, wins, qnums, n, qs, qe, _ = rs_short_target_match(
-    str(tmp_path / 'p.pepidx'), str(tmp_path / 'q.pepidx'), 2, 12, 0, False)
+    str(tmp_path / 'p.pepidx'), rs_queries_index(queries, 2), 2, 12, 0, False)
   assert nums == [1, 3, 4, 5]
   assert seqs == wins == ['WQMK', 'RRHF', 'LATG', 'PQRS']
   assert qnums == [1, 2, 1, 2]
@@ -149,16 +151,14 @@ def test_the_tally_counts_the_hits_the_search_reports_as_reverse(tmp_path, mode,
   indels, edits = MODES[mode]
   rng = random.Random(f'tally-{mode}-{seed}')
   queries, entries = _corpus(rng, indels, edits)
-  proteome, queries_fa = tmp_path / 'proteome.fasta', tmp_path / 'queries.fasta'
+  proteome = tmp_path / 'proteome.fasta'
   _write(proteome, entries)
-  _write(queries_fa, queries)
   proteome_idx = str(tmp_path / 'proteome_2mers.pepidx')
   rs_preprocess(str(proteome), 2, proteome_idx)
   longest = max(map(len, queries))
   total = 0
   for k in (2, 3):
-    queries_idx = str(tmp_path / f'queries_{k}mers.pepidx')
-    rs_preprocess(str(queries_fa), k, queries_idx)
+    queries_idx = rs_queries_index(queries, k)
     for lo, hi in [(5, longest), (2, longest), (6, 9)]:
       want, chance, chance_lens = {}, 0, set()
       for _, t, _, q, n, qs, qe, _ in zip(*rs_short_target_match(proteome_idx, queries_idx, lo, hi, edits, indels)):
@@ -174,3 +174,4 @@ def test_the_tally_counts_the_hits_the_search_reports_as_reverse(tmp_path, mode,
       assert (got_chance, set(got_lens)) == (chance, chance_lens)
       total += sum(counts)
   assert total > 0
+

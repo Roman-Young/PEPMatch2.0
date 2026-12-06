@@ -2,16 +2,14 @@ import heapq
 import operator
 import os
 import re
-import tempfile
 import time
-from collections import Counter
 import polars as pl
 from pathlib import Path
 from Bio import SeqIO
 from .preprocessor import SEARCH_KS, elapsed, prepare_indexes, ready_index
-from ._rs import (rs_preprocess, rs_match, rs_discontinuous, rs_discontinuous_fewest, rs_discontinuous_rows,
+from ._rs import (rs_match, rs_discontinuous, rs_discontinuous_fewest, rs_discontinuous_rows,
                   rs_metadata, rs_match_counts, rs_indel_match, rs_short_lengths, rs_short_target_match,
-                  rs_short_target_counts)
+                  rs_short_target_counts, rs_queries_index)
 
 VALID_OUTPUT_FORMATS = ['dataframe', 'polars', 'pandas', 'csv', 'tsv', 'xlsx', 'json']
 DATAFRAME_OUTPUT_FORMATS = frozenset({'dataframe', 'polars', 'pandas'})
@@ -391,6 +389,8 @@ class Matcher:
     self.reverses = not best_match
     self._ready_indexes = {}
     self._build_seconds = 0.0
+    self._query_frame = None      # _queries(), built on first use
+    self._metadata_cache = {}     # _metadata_table(), per match() call: index path -> rows read
     self.output_name = output_name or 'PEPMatch_results'
 
     self.query = self._parse_query(query)
@@ -448,6 +448,8 @@ class Matcher:
 
   def _clean_query(self):
     """Drop the discontinuous epitopes from the linear query set."""
+    if not self.discontinuous_epitopes:
+      return self.query
     discontinuous_ids = set(self.discontinuous_epitopes.keys())
     return [
       (qid, seq) for qid, seq in self.query
@@ -459,8 +461,21 @@ class Matcher:
     or a non-ASCII character, or an epitope with a position below 1 -- and warn about them.
     They are reported as misses instead of stopping the run. Each also records how many
     searchable queries came before it, so its miss row can go back in its place."""
+    # One pass in Polars clears almost every query: non-empty printable ASCII without '>' (no
+    # whitespace, which is below '!' or non-ASCII) passes every check below. Only the rest, and
+    # the epitopes with a bad position, are looked at one by one.
+    sequences = pl.Series([seq for _, seq in self.query], dtype=pl.Utf8)
+    flagged = sequences.str.contains(r'^[!-=?-~]+$').not_().arg_true().to_list()
+    if self._negative_epitopes:
+      flagged = sorted(set(flagged) | {i for i, q in enumerate(self.query) if q in self._negative_epitopes})
+    if not flagged:
+      return []
     searchable, unsearchable = [], []
-    for qid, seq in self.query:
+    flagged = set(flagged)
+    for i, (qid, seq) in enumerate(self.query):
+      if i not in flagged:
+        searchable.append((qid, seq))
+        continue
       if (qid, seq) in self._negative_epitopes:
         reason = 'lists a position below 1 (positions are 1-based)'
       elif seq.split() != [seq]:   # empty, or whitespace anywhere
@@ -541,7 +556,7 @@ class Matcher:
 
   def index_ks(self):
     """Every k this search reads an index for (discontinuous epitopes use the 2-mer index)."""
-    lengths = {len(seq) for _, seq in self.query}
+    lengths = self._query_lengths()
     ks = set(index_ks(lengths, max(self.max_mismatches, self.max_indels), self.best_match,
                       self.mismatch_cap, self.indel_cap))
     return sorted(ks | {2} if self.discontinuous_epitopes and not self.counts_only else ks)
@@ -552,7 +567,7 @@ class Matcher:
     since most peptides match before they reach the smaller ks."""
     if not self.best_match:
       return self.index_ks()
-    lengths = {len(seq) for _, seq in self.query}
+    lengths = self._query_lengths()
     ks = {k_for(length, budget) for length in lengths
           for budget in best_match_rounds(length, self.mismatch_cap, self.indel_cap)[0] if budget is not None}
     return sorted(ks | {2} if self.discontinuous_epitopes else ks)
@@ -562,6 +577,7 @@ class Matcher:
     linear_df = pl.DataFrame()
     discontinuous_df = pl.DataFrame()
     self._build_seconds = 0.0   # this run's builds only, if match() is called again
+    self._metadata_cache = {}
     self._no_match = (0, [])    # best match: how many linear queries found nothing, the first IDs
     self._epitope_no_match = (0, [])   # and how many epitopes
     self._announce()
@@ -605,8 +621,8 @@ class Matcher:
     option, this is how a terminal user sees what is going on before the search runs."""
     parts = []
     if self.query:
-      lengths = [len(seq) for _, seq in self.query]
-      span = f'{min(lengths)}-{max(lengths)}' if min(lengths) != max(lengths) else f'{min(lengths)}'
+      lengths = self._queries()['length']
+      span = f'{lengths.min()}-{lengths.max()}' if lengths.min() != lengths.max() else f'{lengths.min()}'
       parts.append(f'{_count(len(self.query), "peptide")} ({span} aa)')
     if self.discontinuous_epitopes:   # counts are kept for linear peptides only
       epitopes = _count(len(self.discontinuous_epitopes), 'discontinuous epitope')
@@ -640,7 +656,7 @@ class Matcher:
       total = len(self.query) + len(self._unsearchable_rows())
       key = [pl.col('Query ID').cast(pl.Utf8), pl.col('Query Sequence').cast(pl.Utf8)]
       counted = df.filter(pl.col('Count') > 0).select(*key, 'Count')
-      queries = pl.DataFrame(self.query, schema={'Query ID': pl.Utf8, 'Query Sequence': pl.Utf8}, orient='row')
+      queries = self._queries().select('Query ID', 'Query Sequence')
       matched = queries.join(counted, on=['Query ID', 'Query Sequence'], how='semi').height
       split = ''
       if self.query:   # the reverse search ran (set-aside queries alone are not searched)
@@ -687,12 +703,14 @@ class Matcher:
     """The indexes `queries` are searched against, one per k, and for each query the position
     of its index in that list: what rs_match and its siblings take to search every query at its
     own k in one call."""
-    k_of_length = {length: k_for(length, edits) for length in {len(seq) for _, seq in queries}}
+    lengths = pl.Series([seq for _, seq in queries], dtype=pl.Utf8).str.len_chars()
+    k_of_length = {length: k_for(length, edits) for length in lengths.unique().to_list()}
     ks = sorted(set(k_of_length.values()))
     slot_of_k = {k: slot for slot, k in enumerate(ks)}
-    slots = [slot_of_k[k_of_length[len(seq)]] for _, seq in queries]
+    slot_series = lengths.replace_strict({n: slot_of_k[k] for n, k in k_of_length.items()}, return_dtype=pl.UInt8)
+    slots = slot_series.to_list()
     paths = [self._index(k) for k in ks]
-    per_k = Counter(slots)
+    per_k = dict(zip(*slot_series.value_counts().to_dict(as_series=False).values()))
     for slot, k in enumerate(ks):
       print(f"{action} {_count(per_k[slot], 'peptide')} against {self.proteome_name} (k={k}, "
             f"{'max_indels' if is_indels else 'max_mismatches'}={edits})...")
@@ -792,12 +810,12 @@ class Matcher:
     if not counts.height:
       return None
     # An entry is in one k group only, but a query can hit entries of several.
-    counts = counts.with_columns(pl.Series(searched, dtype=pl.Int64).gather(counts['q_num'] - 1).alias('_q'))
+    counts = counts.with_columns(searched.gather(counts['q_num'] - 1).alias('_q'))
     counts = counts.group_by('_q', level).agg(pl.col('Reverse').sum())
-    ids, seqs = zip(*self.query)
+    queries = self._queries()
     return counts.with_columns(
-      pl.Series(ids, dtype=pl.Utf8).gather(counts['_q']).alias('Query ID'),
-      pl.Series(seqs, dtype=pl.Utf8).gather(counts['_q']).alias('Query Sequence'),
+      queries['Query ID'].gather(counts['_q']).alias('Query ID'),
+      queries['Query Sequence'].gather(counts['_q']).alias('Query Sequence'),
     )
 
   def _run_reverse_search(self, action, run):
@@ -811,11 +829,14 @@ class Matcher:
     shortest such entry are indexed.
 
     `run(proteome index, queries index, lo, hi)` searches the entries of length [lo, hi) of one
-    k group. Returns None when the search does not run, else (searched, results): queries index
-    protein n + 1 is self.query[searched[n]], and results holds run's result per group."""
+    k group. The queries index is built in memory (rs_queries_index) and never touches the disk.
+    Returns None when the search does not run, else (searched, results): queries index protein
+    n + 1 is self.query[searched[n]] (searched an Int64 Series), and results holds run's result
+    per group."""
     is_indels = self.max_indels > 0
     edits = self.max_indels if is_indels else self.max_mismatches
-    longest = max(len(seq) for _, seq in self.query)
+    queries = self._queries()
+    longest = queries['length'].max()
     # Any of this proteome's indexes holds every entry's sequence, and they all number the
     # proteins the same way; the forward search has just made its smallest-k one ready.
     pepidx_path = self._index(min(self.index_ks()))
@@ -833,7 +854,7 @@ class Matcher:
       return None
     # A query can hold only entries shorter than itself.
     shortest = lengths[0][0]
-    searched = [i for i, (_, seq) in enumerate(self.query) if len(seq) > shortest]
+    searched = (queries['length'] > shortest).arg_true().cast(pl.Int64)
 
     # One group per k: k_for never falls as length grows, so each k covers one length range
     # [lo, hi), at most len(SEARCH_KS) of them.
@@ -846,20 +867,11 @@ class Matcher:
         groups.append([k, length, length + 1])
 
     self._recall_warning(edits, what='proteome entries', lengths=[length for length, _ in lengths])
-    results = []
-    with tempfile.TemporaryDirectory() as tmp:
-      queries_fasta = os.path.join(tmp, 'queries.fasta')
-      with open(queries_fasta, 'w') as f:
-        # protein number n + 1 is query searched[n]
-        f.writelines(f'>{n + 1}\n{self.query[i][1]}\n' for n, i in enumerate(searched))
-
-      print(f"{action} in reverse: {_count(sum(count for _, count in lengths), 'entry', 'entries')} of {self.proteome_name} "
-            f"({MIN_TARGET_LEN}+ aa, shorter than the longest query) inside the queries "
-            f"(k={','.join(str(k) for k, _, _ in groups)}, {'max_indels' if is_indels else 'max_mismatches'}={edits})...")
-      for k, lo, hi in groups:
-        queries_index = os.path.join(tmp, f'queries_{k}mers.pepidx')
-        rs_preprocess(queries_fasta, k, queries_index)
-        results.append(run(pepidx_path, queries_index, lo, hi))
+    sequences = queries['Query Sequence'].gather(searched).to_list()   # protein n + 1 is query searched[n]
+    print(f"{action} in reverse: {_count(sum(count for _, count in lengths), 'entry', 'entries')} of {self.proteome_name} "
+          f"({MIN_TARGET_LEN}+ aa, shorter than the longest query) inside the queries "
+          f"(k={','.join(str(k) for k, _, _ in groups)}, {'max_indels' if is_indels else 'max_mismatches'}={edits})...")
+    results = [run(pepidx_path, rs_queries_index(sequences, k), lo, hi) for k, lo, hi in groups]
     return searched, results
 
   def _chance_warning(self, n, lengths):
@@ -888,9 +900,9 @@ class Matcher:
     schema = {'t_num': pl.Int64, 't_seq': pl.Utf8, 'win': pl.Utf8, 'q_num': pl.Int64, 'n': pl.Int64,
               'qs': pl.Int64, 'qe': pl.Int64, 'positions': pl.Utf8}
     hits = pl.concat([pl.DataFrame(dict(zip(names, cols)), schema=schema) for cols in parts])
-    hits = hits.with_columns(pl.Series(searched, dtype=pl.Int64).gather(hits['q_num'] - 1).alias('_q')).drop('q_num')
+    hits = hits.with_columns(searched.gather(hits['q_num'] - 1).alias('_q')).drop('q_num')
     # An entry as long as the query is the forward search's to find.
-    q_len = pl.Series([len(seq) for _, seq in self.query], dtype=pl.Int64).gather(hits['_q'])
+    q_len = self._queries()['length'].gather(hits['_q'])
     shorter = pl.col('t_seq').str.len_chars() < q_len
     # Reported as reverse rows: the hits _merge_short_targets does not fold into forward rows
     # (those span the whole query; see _reverse_counts).
@@ -927,13 +939,29 @@ class Matcher:
       query['_run'],
     )
 
+  def _queries(self):
+    """self.query as a frame -- Query ID, Query Sequence, length (residues) and _run -- built
+    once, so no step walks the queries in Python again: the linear queries are fixed once
+    __init__ has set aside the ones it cannot search. _run numbers the query runs as the result
+    rows number them (_merge_short_targets, _add_unsearchable_misses): consecutive identical
+    (ID, sequence) queries share one."""
+    if self._query_frame is None:
+      ids, seqs = zip(*self.query) if self.query else ((), ())
+      queries = pl.DataFrame({'Query ID': pl.Series(ids, dtype=pl.Utf8), 'Query Sequence': pl.Series(seqs, dtype=pl.Utf8)})
+      same = pl.struct('Query ID', 'Query Sequence')
+      self._query_frame = queries.with_columns(
+        length=pl.col('Query Sequence').str.len_chars().cast(pl.Int64),
+        _run=same.ne_missing(same.shift(1)).cum_sum().cast(pl.Int64) - 1,
+      )
+    return self._query_frame
+
+  def _query_lengths(self):
+    """The distinct lengths of the linear queries."""
+    return set(self._queries()['length'].unique().to_list())
+
   def _query_runs(self):
-    """self.query as a frame (Query ID, Query Sequence, _run), _run numbering the query runs
-    as the result rows number them (_merge_short_targets, _add_unsearchable_misses):
-    consecutive identical (ID, sequence) queries share one."""
-    queries = pl.DataFrame(self.query, schema={'Query ID': pl.Utf8, 'Query Sequence': pl.Utf8}, orient='row')
-    same = pl.struct('Query ID', 'Query Sequence')
-    return queries.with_columns(_run=same.ne_missing(same.shift(1)).cum_sum().cast(pl.Int64) - 1)
+    """(Query ID, Query Sequence, _run) of every linear query (see _queries)."""
+    return self._queries().select('Query ID', 'Query Sequence', '_run')
 
   def _merge_short_targets(self, forward, short):
     """Add the reverse hits to the forward results without changing any forward row, and give
@@ -953,6 +981,11 @@ class Matcher:
     # Repeated identical queries share a run, and their rows are the same anyway.
     same = pl.struct('Query ID', 'Query Sequence')
     forward = forward.with_columns(_run=same.ne_missing(same.shift(1)).cum_sum() - 1)
+    columns = forward.columns
+    # Only the queries with a reverse hit can lose a reverse row to a forward one or their miss
+    # row, so the matching below looks at their forward rows alone: usually a few of many.
+    forward = forward.with_row_index('_row')
+    touched = forward.filter(pl.col('_run').is_in(short['_run'].unique().implode()))
 
     # The query span is part of the key: an entry can sit at several places in one query,
     # and only the placement covering the whole query is the forward row's alignment.
@@ -960,7 +993,7 @@ class Matcher:
            'Index start', 'Index end', 'Query start', 'Query end']
     # A forward search that hit nothing leaves its text columns typed Null, which cannot be
     # joined against strings.
-    forward_keys = forward.filter(hit).with_columns(
+    forward_keys = touched.filter(hit).with_columns(
       pl.lit(1, dtype=pl.Int64).alias('Query start'),
       pl.col('Query Sequence').str.len_chars().cast(pl.Int64).alias('Query end'),
     ).select(key).cast(dict(short.select(key).schema))
@@ -968,11 +1001,10 @@ class Matcher:
     short = short.with_columns(
       pl.lit('reverse').alias('Direction'),
       pl.concat_str(pl.col('Query start'), pl.lit('-'), pl.col('Query end')).alias('Query Span'),
-    ).select(forward.columns)
+    ).select(columns)
 
     gained = short.select('Query ID', 'Query Sequence').unique()
-    forward = forward.with_row_index('_row')
-    resolved = forward.filter(~hit).join(gained, on=['Query ID', 'Query Sequence'], how='semi').get_column('_row')
+    resolved = touched.filter(~hit).join(gained, on=['Query ID', 'Query Sequence'], how='semi').get_column('_row')
     forward = forward.filter(~pl.col('_row').is_in(resolved.implode())).drop('_row')
     # The stable sort puts each query's reverse rows right after its forward rows.
     merged = pl.concat([forward, short], how='vertical_relaxed')
@@ -1161,10 +1193,28 @@ class Matcher:
   def _metadata_table(self, pepidx_path: str, protein_nums=None) -> pl.DataFrame:
     """Metadata for `protein_nums` (every protein when None), read from `pepidx_path`, the
     index the search just used. Protein numbers are that index's own FASTA ordinals, so any
-    other file -- including one whose name merely shares this proteome's prefix -- would
-    misattribute every hit. Searches pass only the proteins they hit: building the whole
-    proteome's table (82k rows for human) cost more than the search itself on small queries.
-    A hit on a protein this index lacks means the search's indexes disagree, which raises."""
+    other file -- including one whose name merely shares this proteome's prefix, or a stale
+    index of this proteome the freshness check cannot see -- would misattribute every hit.
+    Searches pass only the proteins they hit: building the whole proteome's table (82k rows for
+    human) cost more than the search itself on small queries. Within one match() each protein
+    is read once per index (best match comes back to the same indexes every round): the frame
+    returned holds at least the rows asked for, one per protein, so callers join on
+    protein_num. A hit on a protein this index lacks means the search's indexes disagree,
+    which raises."""
+    if protein_nums is None:
+      return self._read_metadata(pepidx_path, None)
+    wanted = pl.Series(protein_nums, dtype=pl.UInt32)
+    cache = self._metadata_cache.get(pepidx_path)
+    if cache is not None:
+      wanted = wanted.filter(~wanted.is_in(cache['protein_num'].implode()))
+    if cache is None or wanted.len():
+      fresh = self._read_metadata(pepidx_path, wanted.to_list())
+      cache = fresh if cache is None else pl.concat([cache, fresh])
+      self._metadata_cache[pepidx_path] = cache
+    return cache
+
+  def _read_metadata(self, pepidx_path, protein_nums):
+    """_metadata_table's rows, read from the index (rs_metadata)."""
     try:
       pnum, pid, name, species, taxon, gene, exist, seqver, geneprio, swiss = rs_metadata(pepidx_path, protein_nums)
     except ValueError as e:   # .pepidx files are reused by name, so a FASTA edited in place leaves stale ones
@@ -1240,13 +1290,13 @@ class Matcher:
       base = base.with_columns(slot=pl.Series(row_slots, dtype=pl.UInt8))
       hits = base.filter(pl.col('protein_num').is_not_null())
       metadata = pl.concat([
-        self._metadata_table(pepidx_paths[slot], group['protein_num'].unique().to_list())
+        self._metadata_table(pepidx_paths[slot], group['protein_num'].unique())
           .with_columns(slot=pl.lit(slot, dtype=pl.UInt8))
         for (slot,), group in hits.group_by('slot')
       ] or [self._metadata_table(pepidx_paths[0], []).with_columns(slot=pl.lit(0, dtype=pl.UInt8))])
       keys = ['slot', 'protein_num']
     else:
-      hit_proteins = base.get_column('protein_num').drop_nulls().unique().to_list()
+      hit_proteins = base.get_column('protein_num').drop_nulls().unique()
       metadata = self._metadata_table(pepidx_paths[0], hit_proteins)
       keys = ['protein_num']
     df = base.join(metadata, on=keys, how='left', maintain_order='left').drop(keys)

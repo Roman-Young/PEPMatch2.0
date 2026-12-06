@@ -447,6 +447,38 @@ fn kmer_run_end(occurrences: &[Occurrence], start: usize) -> usize {
 /// The index is written once, to a temporary name, and renamed into place when complete, so
 /// an interrupted build never leaves a partial .pepidx behind.
 fn write_pepidx_sorted(path: &str, k: usize, proteins: &[Protein], metadata_list: &[Metadata]) {
+    let tmp_path = format!("{}.tmp.{}", path, std::process::id());
+    let file = File::create(&tmp_path).expect("Cannot create output file");
+    let mut writer = BufWriter::new(file);
+    write_sorted_into(&mut writer, k, proteins, metadata_list);
+    writer.flush().unwrap();
+    drop(writer);
+    std::fs::rename(&tmp_path, path).expect("Cannot move the finished index into place");
+}
+
+/// The bytes of a .pepidx for `sequences`, built in memory and never written to disk: the
+/// reverse search's index of the user's queries, which lives only for one search. Protein n + 1
+/// is sequences[n]; the metadata fields are empty, as no search reads a query's metadata.
+/// Sequences are taken as given (queries are uppercased and checked before they get here).
+pub(crate) fn pepidx_bytes(sequences: &[String], k: usize) -> Vec<u8> {
+    let proteins: Vec<Protein> = sequences
+        .iter()
+        .enumerate()
+        .map(|(n, s)| Protein { header: (n + 1).to_string(), sequence: s.clone() })
+        .collect();
+    let empty = || Metadata {
+        protein_id: String::new(), protein_name: String::new(), species: String::new(),
+        taxon_id: String::new(), gene: String::new(), pe_level: String::new(),
+        sequence_version: String::new(), gene_priority: String::new(), swissprot: String::new(),
+    };
+    let metadata_list: Vec<Metadata> = proteins.iter().map(|_| empty()).collect();
+    let mut bytes = Vec::new();
+    write_sorted_into(&mut bytes, k, &proteins, &metadata_list);
+    bytes
+}
+
+/// The sorting build's .pepidx bytes, written to `writer` (a file or a buffer in memory).
+fn write_sorted_into<W: Write>(writer: &mut W, k: usize, proteins: &[Protein], metadata_list: &[Metadata]) {
     let mut concat_seq = Vec::new();
     let mut protein_offsets: Vec<u64> = Vec::with_capacity(proteins.len());
     for protein in proteins {
@@ -504,9 +536,6 @@ fn write_pepidx_sorted(path: &str, k: usize, proteins: &[Protein], metadata_list
         write_length_prefixed(&mut metadata_buf, &meta.swissprot);
     }
 
-    let tmp_path = format!("{}.tmp.{}", path, std::process::id());
-    let file = File::create(&tmp_path).expect("Cannot create output file");
-    let mut writer = BufWriter::new(file);
     writer.write_all(b"PEPIDX05").unwrap();
     writer.write_all(&(k as u8).to_le_bytes()).unwrap();
     writer.write_all(&(proteins.len() as u32).to_le_bytes()).unwrap();
@@ -536,9 +565,6 @@ fn write_pepidx_sorted(path: &str, k: usize, proteins: &[Protein], metadata_list
         }
         start = end;
     }
-    writer.flush().unwrap();
-    drop(writer);
-    std::fs::rename(&tmp_path, path).expect("Cannot move the finished index into place");
 }
 
 pub(crate) fn run(fasta_path: &str, k: usize, output_path: &str) {

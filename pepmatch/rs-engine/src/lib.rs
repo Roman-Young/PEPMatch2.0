@@ -73,23 +73,35 @@ fn rs_short_lengths(pepidx_path: &str, min_len: usize, max_len: usize) -> Vec<(u
     matching::run_short_lengths(pepidx_path, min_len, max_len)
 }
 
+/// The reverse search's index of the queries at one k, built in memory and dropped with this
+/// object: protein n + 1 is sequences[n]. Nothing is written to disk.
+#[pyclass(frozen)]
+struct QueriesIndex {
+    index: matching::PepIndex,
+}
+
+#[pyfunction]
+fn rs_queries_index(py: Python<'_>, sequences: Vec<String>, k: usize) -> QueriesIndex {
+    QueriesIndex { index: py.allow_threads(|| matching::PepIndex::in_memory(&sequences, k)) }
+}
+
 /// Searches the proteins of `proteome_path` with `min_len <= length < max_len` against the
 /// queries index and returns only the hits (see matching::run_short_target_match).
 #[pyfunction]
 fn rs_short_target_match(
-    proteome_path: &str, queries_path: &str, min_len: usize, max_len: usize, edits: usize, indels: bool,
+    proteome_path: &str, queries: &QueriesIndex, min_len: usize, max_len: usize, edits: usize, indels: bool,
 ) -> matching::ShortHitColumns {
-    matching::run_short_target_match(proteome_path, queries_path, min_len, max_len, edits, indels)
+    matching::run_short_target_match(proteome_path, &queries.index, min_len, max_len, edits, indels)
 }
 
 /// Reverse hits tallied per (query, edits), without keeping any (see
 /// matching::run_short_target_counts).
 #[pyfunction]
 fn rs_short_target_counts(
-    proteome_path: &str, queries_path: &str, min_len: usize, max_len: usize, edits: usize, indels: bool,
+    proteome_path: &str, queries: &QueriesIndex, min_len: usize, max_len: usize, edits: usize, indels: bool,
     chance_residues: usize,
 ) -> matching::ShortCountColumns {
-    matching::run_short_target_counts(proteome_path, queries_path, min_len, max_len, edits, indels, chance_residues)
+    matching::run_short_target_counts(proteome_path, &queries.index, min_len, max_len, edits, indels, chance_residues)
 }
 
 /// Hits per (peptide, mismatch or indel level), rows in query order, one row with no level and
@@ -137,6 +149,8 @@ fn _rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(rs_metadata, m)?)?;
     m.add_function(wrap_pyfunction!(rs_short_proteins, m)?)?;
     m.add_function(wrap_pyfunction!(rs_short_lengths, m)?)?;
+    m.add_class::<QueriesIndex>()?;
+    m.add_function(wrap_pyfunction!(rs_queries_index, m)?)?;
     m.add_function(wrap_pyfunction!(rs_short_target_match, m)?)?;
     m.add_function(wrap_pyfunction!(rs_short_target_counts, m)?)?;
     m.add_function(wrap_pyfunction!(rs_match_counts, m)?)?;

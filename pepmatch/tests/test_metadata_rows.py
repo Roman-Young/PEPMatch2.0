@@ -129,8 +129,10 @@ def test_reading_only_the_hit_proteins_gives_the_frame_reading_every_protein_giv
 
   hits = 0
   for matcher, cols, pepidx_paths, is_indels, row_slots in captured:
+    matcher._metadata_cache = {}   # each build reads its own metadata
     hit_proteins_only = matcher._to_dataframe(cols, pepidx_paths, is_indels, row_slots)
     monkeypatch.setattr(matcher_module, 'rs_metadata', lambda path, protein_nums=None: rs_metadata(path))
+    matcher._metadata_cache = {}
     every_protein = matcher._to_dataframe(cols, pepidx_paths, is_indels, row_slots)
     monkeypatch.undo()
     plt.assert_frame_equal(hit_proteins_only, every_protein)
@@ -145,3 +147,19 @@ def test_a_protein_the_index_lacks_raises_with_a_rebuild_hint(proteome):
   matcher = Matcher(query=['MKVLAT'], proteome_file=str(proteome), preprocessed_files_path=str(proteome.parent))
   with pytest.raises(ValueError, match='protein number 4 .* different versions'):
     matcher._metadata_table(index_of(proteome), [1, 4])
+
+
+@pytest.mark.parametrize('scenario', ['best match', 'mismatch', 'one indel'])
+def test_each_protein_is_read_once_per_index_in_a_search(monkeypatch, tmp_path, scenario):
+  # Best match comes back to the same indexes round after round, and the reverse search labels
+  # its rows from one the forward search used: neither reads a protein's metadata from an index
+  # a second time. Best match is the case that would re-read here (8 reads of 4 proteins without
+  # the cache); the plain searches guard the single-pass paths. The frames are unchanged (test
+  # above, and every search test).
+  reads = []
+  def spy(path, protein_nums=None):
+    reads.extend((path, n) for n in protein_nums)
+    return rs_metadata(path, protein_nums)
+  monkeypatch.setattr(matcher_module, 'rs_metadata', spy)
+  Matcher(proteome_file=DATA / 'proteome.fasta', preprocessed_files_path=str(tmp_path), **SEARCHES[scenario]).match()
+  assert reads and len(reads) == len(set(reads))

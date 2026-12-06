@@ -303,14 +303,14 @@ def test_only_queries_longer_than_an_entry_are_indexed(monkeypatch, tmp_path):
   # the hits still name the right queries around it.
   from pepmatch import matcher
   indexed = []
-  real = matcher.rs_preprocess
-  def spy(fasta, k, out):
-    indexed.append(Path(fasta).read_text())
-    return real(fasta, k, out)
-  monkeypatch.setattr(matcher, 'rs_preprocess', spy)
+  real = matcher.rs_queries_index
+  def spy(sequences, k):
+    indexed.append(list(sequences))
+    return real(sequences, k)
+  monkeypatch.setattr(matcher, 'rs_queries_index', spy)
   queries = ['WWWWWW', QUERY, 'GGGGGG', 'SFVKSHFSRQLEE']
   df = search(tmp_path, {'N9': QUERY[3:12], 'X': 'CCCCCCCCCCCCCCCCCCCCCCCCCCCCCC'}, query=queries)
-  assert indexed == [f'>1\n{QUERY}\n>2\nSFVKSHFSRQLEE\n']
+  assert indexed == [[QUERY, 'SFVKSHFSRQLEE']]
   assert df['Query ID'].to_list() == ['1', '2', '3', '4']
   assert df['Matched Sequence'].to_list() == [None, QUERY[3:12], None, None]
 
