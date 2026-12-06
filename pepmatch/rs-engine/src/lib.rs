@@ -79,6 +79,16 @@ fn rs_short_target_match(
     matching::run_short_target_match(proteome_path, queries_path, min_len, max_len, edits, indels)
 }
 
+/// Reverse hits tallied per (query, edits), without keeping any (see
+/// matching::run_short_target_counts).
+#[pyfunction]
+fn rs_short_target_counts(
+    proteome_path: &str, queries_path: &str, min_len: usize, max_len: usize, edits: usize, indels: bool,
+    chance_residues: usize,
+) -> matching::ShortCountColumns {
+    matching::run_short_target_counts(proteome_path, queries_path, min_len, max_len, edits, indels, chance_residues)
+}
+
 /// Hits per (peptide, mismatch or indel level), rows in query order, one row with no level and
 /// Count 0 for a peptide with no hits; indexes chosen as in rs_match (rs_indel_match with `indels`).
 #[pyfunction]
@@ -118,6 +128,7 @@ fn _rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(rs_short_proteins, m)?)?;
     m.add_function(wrap_pyfunction!(rs_short_lengths, m)?)?;
     m.add_function(wrap_pyfunction!(rs_short_target_match, m)?)?;
+    m.add_function(wrap_pyfunction!(rs_short_target_counts, m)?)?;
     m.add_function(wrap_pyfunction!(rs_match_counts, m)?)?;
     m.add_function(wrap_pyfunction!(rs_indel_match, m)?)?;
     m.add_function(wrap_pyfunction!(rs_indel_positions, m)?)?;

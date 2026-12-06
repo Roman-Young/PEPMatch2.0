@@ -10,7 +10,8 @@ from pathlib import Path
 from Bio import SeqIO
 from .preprocessor import SEARCH_KS, elapsed, prepare_indexes, ready_index
 from ._rs import (rs_preprocess, rs_match, rs_discontinuous, rs_discontinuous_fewest, rs_discontinuous_rows,
-                  rs_metadata, rs_match_counts, rs_indel_match, rs_short_lengths, rs_short_target_match)
+                  rs_metadata, rs_match_counts, rs_indel_match, rs_short_lengths, rs_short_target_match,
+                  rs_short_target_counts)
 
 VALID_OUTPUT_FORMATS = ['dataframe', 'polars', 'pandas', 'csv', 'tsv', 'xlsx', 'json']
 DATAFRAME_OUTPUT_FORMATS = frozenset({'dataframe', 'polars', 'pandas'})
@@ -723,9 +724,9 @@ class Matcher:
     """Hits per (peptide, mismatch or indel level), each peptide counted at its own k: one row
     per level with a hit, or one row with no level and Count 0 for a peptide with none. Forward
     counts come from the forward search's own matching and Reverse from the reverse search's
-    hits, so they equal the search's rows per level and Direction. Forward memory is O(unique
-    queries), independent of the number of hits; the reverse hits are few (entries shorter
-    than a query) and are counted in one vectorized pass."""
+    hits, so they equal the search's rows per level and Direction. Both are tallied in the
+    engine without keeping any hit, so memory is O(queries), independent of the number of
+    hits."""
     schema = self._count_schema()
     if not self.query:   # counts are kept only for linear peptides
       return pl.DataFrame(schema=schema)
@@ -752,8 +753,7 @@ class Matcher:
       raise RuntimeError('counts rows do not line up with the queries')
     # A query's no-hit row goes once it has a reverse hit.
     forward = forward.filter(~(lvl.is_null() & pl.col('_q').is_in(reverse['_q'].implode())))
-    merged = forward.join(reverse, on=['_q', level, 'Query ID', 'Query Sequence'], how='full',
-                          coalesce=True, nulls_equal=True)
+    merged = forward.join(reverse, on=['_q', level, 'Query ID', 'Query Sequence'], how='full', coalesce=True)
     return merged.with_columns(
       pl.col('Forward').fill_null(0),
       pl.col('Reverse').fill_null(0),
@@ -762,39 +762,48 @@ class Matcher:
     ).sort('_q', level, maintain_order=True).select(list(schema)).cast(schema)
 
   def _reverse_counts(self, level):
-    """Reverse hits per (query place, level), with the query's ID and sequence, or None. A
-    reverse hit spanning the whole query (only possible with indels: an entry shorter by its
-    deletions) is the forward search's own alignment of the query on the whole entry -- the
-    same interior, single-kind indels either way, and the forward search finds every one at
-    these lengths (a query longer than a 5-residue entry has 2 * (2 + 1) residues) -- so it is
-    counted once, as forward, as _merge_short_targets keeps it."""
-    hits = self._reverse_hits(action='Counting')
-    if hits is None:
+    """Reverse hits per (query place, level), with the query's ID and sequence, or None. The
+    engine tallies them without keeping any (rs_short_target_counts), so memory stays
+    O(queries), however many hits there are. A reverse hit spanning the whole query (only
+    possible with indels: an entry shorter by its deletions) is not tallied: it is the forward
+    search's own alignment of the query on the whole entry -- the same interior, single-kind
+    indels either way, and the forward search finds every one at these lengths (a query longer
+    than an entry of MIN_TARGET_LEN residues has at least 2 * (2 + 1)) -- so it is counted once,
+    as forward, as _merge_short_targets keeps it."""
+    is_indels = self.max_indels > 0
+    edits = self.max_indels if is_indels else self.max_mismatches
+    found = self._run_reverse_search('Counting', lambda proteome, queries, lo, hi: rs_short_target_counts(
+      proteome, queries, lo, hi, edits, is_indels, SHORT_TARGET_CHANCE_RESIDUES))
+    if found is None:
       return None
+    searched, parts = found
+    self._chance_warning(sum(part[3] for part in parts), {n for part in parts for n in part[4]})
+    schema = {'q_num': pl.Int64, level: pl.Int64, 'Reverse': pl.UInt64}
+    counts = pl.concat([pl.DataFrame(part[:3], schema=schema, orient='col') for part in parts])
+    if not counts.height:
+      return None
+    # An entry is in one k group only, but a query can hit entries of several.
+    counts = counts.with_columns(pl.Series(searched, dtype=pl.Int64).gather(counts['q_num'] - 1).alias('_q'))
+    counts = counts.group_by('_q', level).agg(pl.col('Reverse').sum())
     ids, seqs = zip(*self.query)
-    q_len = pl.Series([len(s) for s in seqs], dtype=pl.Int64).gather(hits['_q'])
-    hits = hits.filter(~((pl.col('qs') == 1) & (pl.col('qe') == q_len)))
-    counts = hits.group_by('_q', 'n').agg(pl.len().cast(pl.UInt64).alias('Reverse')).rename({'n': level})
     return counts.with_columns(
       pl.Series(ids, dtype=pl.Utf8).gather(counts['_q']).alias('Query ID'),
       pl.Series(seqs, dtype=pl.Utf8).gather(counts['_q']).alias('Query Sequence'),
-      pl.col(level).cast(pl.Int64),
     )
 
-  def _reverse_hits(self, action='Searching'):
-    """The reverse search: hits where a proteome entry shorter than the query lies inside it,
-    within the same edit budget. The forward search lays the whole query on a protein, so an
-    entry shorter than the query never fits and is missed. Here the roles swap: the queries
-    become a small index and each short entry is searched against it with the same engine, at
-    the k its own length gets (k_for, as in the forward search). It runs on its own whenever it
-    can find something: lengths are checked first, and it stops there when no entry of
-    MIN_TARGET_LEN or more is shorter than the longest query; otherwise only the queries longer
-    than the shortest such entry are indexed.
+  def _run_reverse_search(self, action, run):
+    """The reverse search: proteome entries shorter than the query that lie inside it, within
+    the same edit budget. The forward search lays the whole query on a protein, so an entry
+    shorter than the query never fits and is missed. Here the roles swap: the queries become a
+    small index and each short entry is searched against it with the same engine, at the k its
+    own length gets (k_for, as in the forward search). It runs on its own whenever it can find
+    something: lengths are checked first, and it stops there when no entry of MIN_TARGET_LEN
+    or more is shorter than the longest query; otherwise only the queries longer than the
+    shortest such entry are indexed.
 
-    Returns None when nothing was found, else one row per hit, sorted by query, entry, then
-    place in the query: _q (0-based place in self.query), t_num (entry protein number), t_seq
-    (the entry), win (the query window it aligned to), n (edits), qs / qe (1-based span of the
-    query)."""
+    `run(proteome index, queries index, lo, hi)` searches the entries of length [lo, hi) of one
+    k group. Returns None when the search does not run, else (searched, results): queries index
+    protein n + 1 is self.query[searched[n]], and results holds run's result per group."""
     is_indels = self.max_indels > 0
     edits = self.max_indels if is_indels else self.max_mismatches
     longest = max(len(seq) for _, seq in self.query)
@@ -802,8 +811,8 @@ class Matcher:
     # proteins the same way; the forward search has just made its smallest-k one ready.
     pepidx_path = self._index(min(self.index_ks()))
     # (length, count) of the entries to search, shortest first. The entries themselves stay
-    # in the index: rs_short_target_match reads them there and hands back only hits, so
-    # nothing that scales with the number of entries crosses into Python.
+    # in the index and the engine reads them there, so nothing that scales with the number of
+    # entries crosses into Python.
     lengths = rs_short_lengths(pepidx_path, MIN_TARGET_LEN, longest)
     if not lengths:
       return None
@@ -822,10 +831,7 @@ class Matcher:
         groups.append([k, length, length + 1])
 
     self._recall_warning(edits, what='proteome entries', lengths=[length for length, _ in lengths])
-    names = ['t_num', 't_seq', 'win', 'q_num', 'n', 'qs', 'qe']
-    schema = {'t_num': pl.Int64, 't_seq': pl.Utf8, 'win': pl.Utf8, 'q_num': pl.Int64, 'n': pl.Int64,
-              'qs': pl.Int64, 'qe': pl.Int64}
-    frames = []
+    results = []
     with tempfile.TemporaryDirectory() as tmp:
       queries_fasta = os.path.join(tmp, 'queries.fasta')
       with open(queries_fasta, 'w') as f:
@@ -838,27 +844,47 @@ class Matcher:
       for k, lo, hi in groups:
         queries_index = os.path.join(tmp, f'queries_{k}mers.pepidx')
         rs_preprocess(queries_fasta, k, queries_index)
-        cols = rs_short_target_match(pepidx_path, queries_index, lo, hi, edits, is_indels)
-        frames.append(pl.DataFrame(dict(zip(names, cols)), schema=schema))
+        results.append(run(pepidx_path, queries_index, lo, hi))
+    return searched, results
 
-    hits = pl.concat(frames)
+  def _chance_warning(self, n, lengths):
+    """An entry of a few residues occurs by chance in many queries, so its hits say little:
+    warn about the `n` reverse hits sharing fewer than SHORT_TARGET_CHANCE_RESIDUES residues
+    with their query (entry length minus the edits used, a lower bound for deletions)."""
+    if n:
+      print(f"Warning: {n} short-target hit(s) share fewer than {SHORT_TARGET_CHANCE_RESIDUES} "
+            f"residues with their query (entry lengths: {sorted(lengths)}); sequences that short are likely "
+            f"to occur in a query by chance.")
+
+  def _reverse_hits(self):
+    """The reverse search's hits (_run_reverse_search), or None when there are none: one row
+    per hit, sorted by query, entry, then place in the query, with _q (0-based place in
+    self.query), t_num (entry protein number), t_seq (the entry), win (the query window it
+    aligned to), n (edits), qs / qe (1-based span of the query)."""
+    is_indels = self.max_indels > 0
+    edits = self.max_indels if is_indels else self.max_mismatches
+    found = self._run_reverse_search('Searching', lambda proteome, queries, lo, hi: rs_short_target_match(
+      proteome, queries, lo, hi, edits, is_indels))
+    if found is None:
+      return None
+    searched, parts = found
+    names = ['t_num', 't_seq', 'win', 'q_num', 'n', 'qs', 'qe']
+    schema = {'t_num': pl.Int64, 't_seq': pl.Utf8, 'win': pl.Utf8, 'q_num': pl.Int64, 'n': pl.Int64,
+              'qs': pl.Int64, 'qe': pl.Int64}
+    hits = pl.concat([pl.DataFrame(dict(zip(names, cols)), schema=schema) for cols in parts])
     hits = hits.with_columns(pl.Series(searched, dtype=pl.Int64).gather(hits['q_num'] - 1).alias('_q')).drop('q_num')
     # An entry as long as the query is the forward search's to find.
     q_len = pl.Series([len(seq) for _, seq in self.query], dtype=pl.Int64).gather(hits['_q'])
-    hits = hits.filter(pl.col('t_seq').str.len_chars() < q_len)
+    shorter = pl.col('t_seq').str.len_chars() < q_len
+    # Reported as reverse rows: the hits _merge_short_targets does not fold into forward rows
+    # (those span the whole query; see _reverse_counts).
+    reported = shorter & ~((pl.col('qs') == 1) & (pl.col('qe') == q_len))
+    chance = hits.filter(reported & (pl.col('t_seq').str.len_chars() - pl.col('n') < SHORT_TARGET_CHANCE_RESIDUES))
+    self._chance_warning(chance.height, set(chance['t_seq'].str.len_chars().to_list()))
+    hits = hits.filter(shorter)
     if not hits.height:
       return None
-    hits = hits.sort('_q', 't_num', 'qs', 'qe', maintain_order=True).select('_q', *names[:2], 'win', 'n', 'qs', 'qe')
-
-    # An entry of a few residues occurs by chance in many queries, so its hits say little.
-    # Residues shared = entry length minus the edits used (a lower bound for deletions).
-    chance = hits.filter(pl.col('t_seq').str.len_chars() - pl.col('n') < SHORT_TARGET_CHANCE_RESIDUES)
-    if chance.height:
-      chance_lengths = sorted(chance['t_seq'].str.len_chars().unique().to_list())
-      print(f"Warning: {chance.height} short-target hit(s) share fewer than {SHORT_TARGET_CHANCE_RESIDUES} "
-            f"residues with their query (entry lengths: {chance_lengths}); sequences that short are likely "
-            f"to occur in a query by chance.")
-    return hits
+    return hits.sort('_q', 't_num', 'qs', 'qe', maintain_order=True).select('_q', 't_num', 't_seq', 'win', 'n', 'qs', 'qe')
 
   def _short_target_search(self):
     """The reverse search's hits (_reverse_hits) as result rows, reported from the query's

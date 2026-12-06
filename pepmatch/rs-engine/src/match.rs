@@ -1065,6 +1065,87 @@ fn short_protein_ranges(index: &PepIndex, min_len: usize, max_len: usize) -> Vec
     ranges
 }
 
+/// Length of protein `prot_num` (1-based) in `index`.
+fn protein_len(index: &PepIndex, prot_num: usize) -> usize {
+    let base = index.protein_offset(prot_num) as usize;
+    let end = if prot_num < index.num_proteins { index.protein_offset(prot_num + 1) as usize } else { index.seq_len };
+    end - base
+}
+
+/// Reverse hits tallied per (query, edits): (query numbers, edit counts, hit counts) for every
+/// nonzero cell, plus how many tallied hits share fewer than `chance_residues` residues with
+/// their query (entry length minus edits) and those entries' lengths. A hit is tallied when its
+/// entry is shorter than the query and it does not span the whole query (that one is the
+/// forward search's alignment of the query on the whole entry). The same per-entry search as
+/// run_short_target_match, but no hit is kept: memory is O(queries * (edits + 1)) per worker,
+/// independent of the number of hits.
+pub(crate) type ShortCountColumns = (Vec<u32>, Vec<i64>, Vec<u64>, u64, Vec<usize>);
+
+pub(crate) fn run_short_target_counts(
+    proteome_path: &str,
+    queries_path: &str,
+    min_len: usize,
+    max_len: usize,
+    edits: usize,
+    indels: bool,
+    chance_residues: usize,
+) -> ShortCountColumns {
+    let proteome = PepIndex::open(proteome_path);
+    let queries = PepIndex::open(queries_path);
+    let q_len: Vec<usize> = (1..=queries.num_proteins).map(|n| protein_len(&queries, n)).collect();
+    let width = edits + 1;
+    let ranges = short_protein_ranges(&proteome, min_len, max_len);
+    // A few chunks per worker, each with its own dense tally, so the number of tallies stays
+    // bounded however many entries there are.
+    let chunk = ranges.len().div_ceil(4 * rayon::current_num_threads()).max(1);
+    let empty = || (vec![0u64; q_len.len() * width], 0u64, std::collections::BTreeSet::new());
+    let (tally, chance, chance_lens) = ranges
+        .par_chunks(chunk)
+        .map(|part| {
+            let mut acc = empty();
+            for &(_, base, end) in part {
+                let entry = String::from_utf8_lossy(&proteome.mmap[proteome.seq_offset + base..proteome.seq_offset + end]);
+                let records = if indels {
+                    indel_search_peptide("", &entry, edits, &queries, false)
+                } else {
+                    search_peptide("", &entry, queries.k, edits, &queries)
+                };
+                for r in records {
+                    let (Some(q), Some(n), Some(start), Some(stop)) = (r.protein_num, r.mismatches, r.idx_start, r.idx_end) else {
+                        continue;   // a miss record
+                    };
+                    let len = q_len[q as usize - 1];
+                    if entry.len() >= len || (start == 1 && stop as usize == len) {
+                        continue;
+                    }
+                    acc.0[(q as usize - 1) * width + n as usize] += 1;
+                    if entry.len() < chance_residues + n as usize {
+                        acc.1 += 1;
+                        acc.2.insert(entry.len());
+                    }
+                }
+            }
+            acc
+        })
+        .reduce(empty, |mut a, b| {
+            for (x, y) in a.0.iter_mut().zip(b.0) {
+                *x += y;
+            }
+            a.1 += b.1;
+            a.2.extend(b.2);
+            a
+        });
+    let (mut qs, mut ns, mut counts) = (Vec::new(), Vec::new(), Vec::new());
+    for (cell, &c) in tally.iter().enumerate() {
+        if c > 0 {
+            qs.push((cell / width + 1) as u32);
+            ns.push((cell % width) as i64);
+            counts.push(c);
+        }
+    }
+    (qs, ns, counts, chance, chance_lens.into_iter().collect())
+}
+
 /// Every protein with `min_len <= length < max_len`, as (protein numbers, sequences).
 pub(crate) fn run_short_proteins(pepidx_path: &str, min_len: usize, max_len: usize) -> (Vec<u32>, Vec<String>) {
     let index = PepIndex::open(pepidx_path);

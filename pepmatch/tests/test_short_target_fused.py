@@ -6,7 +6,7 @@ order, so rows are compared as sorted lists."""
 import random
 import pytest
 from pepmatch._rs import (rs_preprocess, rs_short_proteins, rs_short_lengths, rs_short_target_match,
-                          rs_match, rs_indel_match)
+                          rs_short_target_counts, rs_match, rs_indel_match)
 
 AMINO_ACIDS = 'ACDEFGHIKLMNPQRSTVWY'
 REPEATS = ['AAAAAA', 'EKEKEK', 'QQQQ', 'LSLSLS', 'GGGGG']
@@ -128,3 +128,39 @@ def test_lengths_and_fused_search_select_the_same_entries(tmp_path):
       if lo <= len(s) < hi:
         expected[len(s)] = expected.get(len(s), 0) + 1
     assert rs_short_lengths(str(tmp_path / 'p.pepidx'), lo, hi) == sorted(expected.items())
+
+
+@pytest.mark.parametrize('mode', MODES)
+@pytest.mark.parametrize('seed', range(4))
+def test_the_tally_counts_the_hits_the_search_reports_as_reverse(tmp_path, mode, seed):
+  # rs_short_target_counts keeps no hit; it must equal a tally of rs_short_target_match's hits
+  # whose entry is shorter than the query and which do not span the whole query, per (query,
+  # edits), and its chance count must cover the same hits.
+  indels, edits = MODES[mode]
+  rng = random.Random(f'tally-{mode}-{seed}')
+  queries, entries = _corpus(rng, indels, edits)
+  proteome, queries_fa = tmp_path / 'proteome.fasta', tmp_path / 'queries.fasta'
+  _write(proteome, entries)
+  _write(queries_fa, queries)
+  proteome_idx = str(tmp_path / 'proteome_2mers.pepidx')
+  rs_preprocess(str(proteome), 2, proteome_idx)
+  longest = max(map(len, queries))
+  total = 0
+  for k in (2, 3):
+    queries_idx = str(tmp_path / f'queries_{k}mers.pepidx')
+    rs_preprocess(str(queries_fa), k, queries_idx)
+    for lo, hi in [(5, longest), (2, longest), (6, 9)]:
+      want, chance, chance_lens = {}, 0, set()
+      for _, t, _, q, n, qs, qe in zip(*rs_short_target_match(proteome_idx, queries_idx, lo, hi, edits, indels)):
+        length = len(queries[q - 1])
+        if len(t) < length and (qs, qe) != (1, length):
+          want[(q, n)] = want.get((q, n), 0) + 1
+          if len(t) - n < 5:
+            chance += 1
+            chance_lens.add(len(t))
+      qnums, ns, counts, got_chance, got_lens = rs_short_target_counts(proteome_idx, queries_idx, lo, hi, edits, indels, 5)
+      assert dict(zip(zip(qnums, ns), counts)) == want, (k, lo, hi)
+      assert list(zip(qnums, ns)) == sorted(want)   # query, then edits
+      assert (got_chance, set(got_lens)) == (chance, chance_lens)
+      total += sum(counts)
+  assert total > 0

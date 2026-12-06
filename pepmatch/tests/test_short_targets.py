@@ -476,6 +476,17 @@ def test_hits_too_short_to_mean_much_are_flagged(tmp_path, capsys):
   assert '1 short-target hit(s) share fewer than 5 residues with their query (entry lengths: [5])' in out
 
 
+@pytest.mark.parametrize('counts_only', [False, True])
+def test_a_hit_folded_into_a_forward_row_is_not_warned_about(tmp_path, capsys, counts_only):
+  # ACDEG lies in ACDEFG with F missing: that spans the whole query, so it is the forward hit.
+  df = search(tmp_path, {'E': 'ACDEG'}, query=['ACDEFG'], max_indels=1, counts_only=counts_only)
+  if counts_only:
+    assert df.select('Count', 'Forward', 'Reverse').rows() == [(1, 1, 0)]
+  else:
+    assert df['Direction'].to_list() == ['forward']
+  assert 'share fewer than' not in capsys.readouterr().out
+
+
 def test_edits_count_against_the_residues_shared(tmp_path, capsys):
   # Six residues with two mismatches leave four in common: flagged. Exact, the same entry is not.
   entry = QUERY[3:9]
