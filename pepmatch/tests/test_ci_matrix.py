@@ -16,3 +16,4 @@ def test_ci_runs_every_test_file_and_only_those():
   assert len(listed) == len(set(listed)), 'a test file is listed twice'
   files = {f'pepmatch/tests/{p.name}' for p in TESTS.glob('test_*.py')}
   assert set(listed) == files, {'not in CI': sorted(files - set(listed)), 'no such file': sorted(set(listed) - files)}
+  assert re.search(r'^\s*run: pytest \$\{\{ matrix\.test-file \}\}\s*$', WORKFLOW.read_text(), re.M), 'jobs do not run their file'
