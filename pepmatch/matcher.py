@@ -2,6 +2,7 @@ import heapq
 import operator
 import os
 import re
+import tempfile
 import time
 import polars as pl
 from pathlib import Path
@@ -829,7 +830,8 @@ class Matcher:
     shortest such entry are indexed.
 
     `run(proteome index, queries index, lo, hi)` searches the entries of length [lo, hi) of one
-    k group. The queries index is built in memory (rs_queries_index) and never touches the disk.
+    k group. The queries index is built in memory (rs_queries_index); only past preprocessing's
+    batched-build size is it written to a temporary folder, as an index of a proteome would be.
     Returns None when the search does not run, else (searched, results): queries index protein
     n + 1 is self.query[searched[n]] (searched an Int64 Series), and results holds run's result
     per group."""
@@ -871,7 +873,12 @@ class Matcher:
     print(f"{action} in reverse: {_count(sum(count for _, count in lengths), 'entry', 'entries')} of {self.proteome_name} "
           f"({MIN_TARGET_LEN}+ aa, shorter than the longest query) inside the queries "
           f"(k={','.join(str(k) for k, _, _ in groups)}, {'max_indels' if is_indels else 'max_mismatches'}={edits})...")
-    results = [run(pepidx_path, rs_queries_index(sequences, k), lo, hi) for k, lo, hi in groups]
+    results = []
+    with tempfile.TemporaryDirectory() as spill:
+      for k, lo, hi in groups:
+        queries_index = rs_queries_index(sequences, k, os.path.join(spill, f'queries_{k}mers.pepidx'))
+        results.append(run(pepidx_path, queries_index, lo, hi))
+        del queries_index   # a spilled index maps its file: let it go before the folder does
     return searched, results
 
   def _chance_warning(self, n, lengths):
@@ -981,6 +988,10 @@ class Matcher:
     # Repeated identical queries share a run, and their rows are the same anyway.
     same = pl.struct('Query ID', 'Query Sequence')
     forward = forward.with_columns(_run=same.ne_missing(same.shift(1)).cum_sum() - 1)
+    # The reverse rows carry _queries' run numbers; the matching below and the sort rely on the
+    # forward rows numbering the same runs (every query has at least one forward row).
+    if forward['_run'].max() != self._queries()['_run'].max():
+      raise RuntimeError('forward rows do not line up with the queries')
     columns = forward.columns
     # Only the queries with a reverse hit can lose a reverse row to a forward one or their miss
     # row, so the matching below looks at their forward rows alone: usually a few of many.

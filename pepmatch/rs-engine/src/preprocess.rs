@@ -456,15 +456,25 @@ fn write_pepidx_sorted(path: &str, k: usize, proteins: &[Protein], metadata_list
     std::fs::rename(&tmp_path, path).expect("Cannot move the finished index into place");
 }
 
-/// The bytes of a .pepidx for `sequences`, built in memory and never written to disk: the
-/// reverse search's index of the user's queries, which lives only for one search. Protein n + 1
-/// is sequences[n]; the metadata fields are empty, as no search reads a query's metadata.
-/// Sequences are taken as given (queries are uppercased and checked before they get here).
-pub(crate) fn pepidx_bytes(sequences: &[String], k: usize) -> Vec<u8> {
+/// The reverse search's index of the user's queries, which lives only for one search: protein
+/// n + 1 is sequences[n]. Built in memory (returned as Some(bytes)) unless it would hold more
+/// than `limit` k-mer occurrences -- SORT_BUILD_MAX_OCCURRENCES by default, where `run` turns to
+/// the batched build to bound memory -- in which case the batched build writes it to
+/// `spill_path` (None when there is nowhere to spill) and None is returned. Each sequence is
+/// trimmed and uppercased, as parse_fasta treats a FASTA's sequence line, so the index finds
+/// what one built from the queries written as a FASTA would; a '>' or a line break, which
+/// would split a record there, is refused. The metadata fields are empty: no search reads a
+/// query's metadata.
+pub(crate) fn queries_index(
+    sequences: &[String], k: usize, spill_path: Option<&str>, limit: Option<usize>,
+) -> Result<Option<Vec<u8>>, String> {
+    if let Some(bad) = sequences.iter().position(|s| s.contains(['>', '\n', '\r'])) {
+        return Err(format!("query {} contains '>' or a line break, which a queries index cannot hold", bad + 1));
+    }
     let proteins: Vec<Protein> = sequences
         .iter()
         .enumerate()
-        .map(|(n, s)| Protein { header: (n + 1).to_string(), sequence: s.clone() })
+        .map(|(n, s)| Protein { header: (n + 1).to_string(), sequence: s.trim().to_ascii_uppercase() })
         .collect();
     let empty = || Metadata {
         protein_id: String::new(), protein_name: String::new(), species: String::new(),
@@ -472,9 +482,18 @@ pub(crate) fn pepidx_bytes(sequences: &[String], k: usize) -> Vec<u8> {
         sequence_version: String::new(), gene_priority: String::new(), swissprot: String::new(),
     };
     let metadata_list: Vec<Metadata> = proteins.iter().map(|_| empty()).collect();
-    let mut bytes = Vec::new();
-    write_sorted_into(&mut bytes, k, &proteins, &metadata_list);
-    bytes
+    let occurrences: usize = proteins.iter().map(|p| (p.sequence.len() + 1).saturating_sub(k)).sum();
+    match spill_path {
+        Some(path) if occurrences > limit.unwrap_or(SORT_BUILD_MAX_OCCURRENCES) => {
+            write_pepidx(path, k, &proteins, &metadata_list);
+            Ok(None)
+        }
+        _ => {
+            let mut bytes = Vec::new();
+            write_sorted_into(&mut bytes, k, &proteins, &metadata_list);
+            Ok(Some(bytes))
+        }
+    }
 }
 
 /// The sorting build's .pepidx bytes, written to `writer` (a file or a buffer in memory).

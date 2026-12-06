@@ -304,9 +304,9 @@ def test_only_queries_longer_than_an_entry_are_indexed(monkeypatch, tmp_path):
   from pepmatch import matcher
   indexed = []
   real = matcher.rs_queries_index
-  def spy(sequences, k):
+  def spy(sequences, k, spill_path=None):
     indexed.append(list(sequences))
-    return real(sequences, k)
+    return real(sequences, k, spill_path)
   monkeypatch.setattr(matcher, 'rs_queries_index', spy)
   queries = ['WWWWWW', QUERY, 'GGGGGG', 'SFVKSHFSRQLEE']
   df = search(tmp_path, {'N9': QUERY[3:12], 'X': 'CCCCCCCCCCCCCCCCCCCCCCCCCCCCCC'}, query=queries)

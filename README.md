@@ -48,7 +48,7 @@ print(df)
 
 ### K-mer size
 
-There is no k to choose. Each query peptide is searched at its own k: `length // (edits + 1)`, where edits is the mismatch or indel budget, kept between 2 and 5. That is the largest seed that still guarantees complete recall for its length and edit budget, capped at 5 because longer seeds do not make a search faster. A peptide shorter than 2 × (edits + 1) is still searched, at k = 2, but without that guarantee, and a warning says so. A batch of mixed lengths is split by k, so a short peptide never slows down a long one, and the peptides come back in the order they were given (discontinuous epitopes follow them; see Mixed Queries).
+There is no k to choose. Each query peptide is searched at its own k: `length // (edits + 1)`, where edits is the mismatch or indel budget, kept between 2 and 5. That is the largest seed that still guarantees complete recall for its length and edit budget, capped at 5 so a proteome needs only four indexes: a longer seed saves little (about 0.15 s on an exact search of 100,000 human peptides at k = 8) for another index of about 0.5 GB. A peptide shorter than 2 × (edits + 1) is still searched, at k = 2, but without that guarantee, and a warning says so. A batch of mixed lengths is split by k, so a short peptide never slows down a long one, and the peptides come back in the order they were given (discontinuous epitopes follow them; see Mixed Queries).
 
 A proteome therefore needs at most four `.pepidx` indexes (k = 2, 3, 4 and 5), about 1.1 GB for the human proteome. `Matcher` builds the ones a search needs the first time and reuses them afterwards.
 
@@ -256,13 +256,13 @@ Searching 2,000 peptides (8-20 aa) against the human proteome (81,837 proteins),
 |------|------|
 | Exact match | ~0.1 s |
 | 1 mismatch | ~0.1 s |
-| 2 mismatches | ~1.3 s |
-| 3 mismatches | ~5.3 s |
+| 2 mismatches | ~1.2 s |
+| 3 mismatches | ~5.0 s |
 | 1 indel | ~0.1 s |
 | 2 indels | ~2.2 s |
 | Best match | ~0.1 s |
 
-100,000 peptides take about 1.6 s for exact matches and 2.6 s for best match.
+100,000 peptides take about 1.3 s for exact matches and 2.4 s for best match.
 
 ### Changes From Earlier Versions
 
@@ -271,7 +271,7 @@ Scripts written for an earlier PEPMatch may need these changes:
 * **No `k` option.** `k` is gone from `Matcher`, and `-k` from both commands; each peptide is searched at its own k (see K-mer size). `Preprocessor(...).preprocess()` with no argument builds all four indexes. A script that passed a larger `k` than its peptides' lengths guarantee may now get more hits.
 * **Short targets are always searched, from 5 residues.** Exact, mismatch and indel searches now also report proteome entries shorter than the query that lie inside it. The `short_targets` / `-s` switch of earlier development builds is gone (passing it is an error). **Entries of 4 residues or fewer are skipped.**
 * **Two new columns** after `Index end` in exact, mismatch and indel searches: `Direction` and `Query Span`. Code that reads columns by position needs updating.
-* **Best match searches indels and takes ceilings.** `-b` now also tries up to 2 indels. `-m` and `-i` cap it (`-m` used to be ignored with `-b`, and `-i` refused). `-b -m 0` therefore means no mismatches, indels only, which is much slower: about 29 s for 100k human peptides, against 2.6 s for plain `-b` and 1.6 s for an exact search. The same holds in Python for `best_match=True, max_mismatches=0`, which scripts often passed because 0 was the default. Exact only is `-b -m 0 -i 0`.
+* **Best match searches indels and takes ceilings.** `-b` now also tries up to 2 indels. `-m` and `-i` cap it (`-m` used to be ignored with `-b`, and `-i` refused). `-b -m 0` therefore means no mismatches, indels only, which is much slower: about 29 s for 100k human peptides, against 2.4 s for plain `-b` and 1.3 s for an exact search. The same holds in Python for `best_match=True, max_mismatches=0`, which scripts often passed because 0 was the default. Exact only is `-b -m 0 -i 0`.
 * **Best match has new columns**: `Mutations`, `Mutation Type` and `Mutated Positions` replace `Mismatches` / `Mutated Positions`. A peptide with no match, whose row used to have empty match columns and `[]`, now reads `no match` in `Mutation Type`, with `Mutated Positions` empty. Rows come in query order, where matched peptides used to come first. CSV parsers expecting the old header need updating.
 * **Best match on discontinuous epitopes** gives each epitope one row, its fewest mismatches with no ceiling unless `-m` sets one, or a `no match` row. It used to return every hit within `-m`, one row each.
 * **Indel search order**: queries come back in the order given, each with its forward hits listed by protein, in FASTA order, then position. Reverse rows are new (see Short Targets).

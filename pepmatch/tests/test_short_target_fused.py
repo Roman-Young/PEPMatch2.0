@@ -175,3 +175,47 @@ def test_the_tally_counts_the_hits_the_search_reports_as_reverse(tmp_path, mode,
       total += sum(counts)
   assert total > 0
 
+
+
+def _hits(proteome_idx, queries_index, longest, edits, indels):
+  return sorted(zip(*rs_short_target_match(proteome_idx, queries_index, 2, longest, edits, indels)))
+
+
+@pytest.mark.parametrize('mode', MODES)
+def test_the_queries_index_cleans_sequences_as_a_fasta_would(tmp_path, mode):
+  # Written as a FASTA, a sequence line is trimmed and uppercased (parse_fasta); the in-memory
+  # index treats each sequence the same way, so lower case and padding find the same hits.
+  indels, edits = MODES[mode]
+  queries, entries = _corpus(random.Random(f'clean-{mode}'), indels, edits)
+  _write(tmp_path / 'p.fasta', entries)
+  rs_preprocess(str(tmp_path / 'p.fasta'), 2, str(tmp_path / 'p.pepidx'))
+  raw = [q.lower() if i % 3 == 0 else f' {q}\t' if i % 3 == 1 else q for i, q in enumerate(queries)]
+  longest = max(map(len, queries))
+  for k in (2, 3):
+    clean = _hits(str(tmp_path / 'p.pepidx'), rs_queries_index(queries, k), longest, edits, indels)
+    assert clean and _hits(str(tmp_path / 'p.pepidx'), rs_queries_index(raw, k), longest, edits, indels) == clean
+
+
+@pytest.mark.parametrize('bad', ['MK>VL', 'MKV\nLAT', 'MKVLAT\r'])
+def test_the_queries_index_refuses_what_would_split_a_record(bad):
+  with pytest.raises(ValueError, match="query 2 contains '>' or a line break"):
+    rs_queries_index(['MKVLAT', bad], 3)
+
+
+@pytest.mark.parametrize('mode', MODES)
+def test_a_queries_index_too_big_to_sort_in_memory_is_spilled_and_finds_the_same(tmp_path, mode):
+  # Past the sorting build's size (forced here with sort_limit=0) the index goes to the spill
+  # path through the batched build, as preprocessing a proteome that size would.
+  indels, edits = MODES[mode]
+  queries, entries = _corpus(random.Random(f'spill-{mode}'), indels, edits)
+  _write(tmp_path / 'p.fasta', entries)
+  rs_preprocess(str(tmp_path / 'p.fasta'), 2, str(tmp_path / 'p.pepidx'))
+  longest = max(map(len, queries))
+  for k in (2, 3, 4):
+    spill = tmp_path / f'q_{k}.pepidx'
+    spilled = rs_queries_index(queries, k, str(spill), sort_limit=0)
+    assert spill.is_file()
+    in_memory = rs_queries_index(queries, k, str(tmp_path / f'unused_{k}.pepidx'))
+    assert not (tmp_path / f'unused_{k}.pepidx').exists()
+    want = _hits(str(tmp_path / 'p.pepidx'), in_memory, longest, edits, indels)
+    assert want and _hits(str(tmp_path / 'p.pepidx'), spilled, longest, edits, indels) == want

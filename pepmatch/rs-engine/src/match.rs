@@ -43,8 +43,8 @@ pub(crate) struct PepIndex {
     num_kmers: usize,
 }
 
-// Sound because the mapping is opened read-only and never mutated; the rayon workers in
-// `run*` only read it.
+// Sound because the bytes (a read-only mapping, or a buffer built once) are never mutated;
+// the rayon workers in `run*` only read them.
 unsafe impl Sync for PepIndex {}
 
 impl PepIndex {
@@ -54,10 +54,16 @@ impl PepIndex {
         Self::from_bytes(IndexBytes::Mapped(mmap))
     }
 
-    /// An index of `sequences` at k-mer size `k`, built in memory (preprocess::pepidx_bytes):
-    /// protein n + 1 is sequences[n].
-    pub(crate) fn in_memory(sequences: &[String], k: usize) -> Self {
-        Self::from_bytes(IndexBytes::Owned(crate::preprocess::pepidx_bytes(sequences, k)))
+    /// The reverse search's index of `sequences` at k-mer size `k` (preprocess::queries_index):
+    /// protein n + 1 is sequences[n]. Held in memory, or, past the occurrence limit, written to
+    /// `spill_path` by the batched build and mapped from there.
+    pub(crate) fn for_queries(
+        sequences: &[String], k: usize, spill_path: Option<&str>, limit: Option<usize>,
+    ) -> Result<Self, String> {
+        Ok(match crate::preprocess::queries_index(sequences, k, spill_path, limit)? {
+            Some(bytes) => Self::from_bytes(IndexBytes::Owned(bytes)),
+            None => Self::open(spill_path.expect("an index is spilled only to a given path")),
+        })
     }
 
     fn from_bytes(mmap: IndexBytes) -> Self {
@@ -1256,7 +1262,7 @@ pub(crate) type ShortHitColumns =
 
 /// The reversed half of the short-target search: every protein of `proteome_path` with
 /// `min_len <= length < max_len` is searched, as a peptide, against `queries` (an index of
-/// the user's queries, built in memory: PepIndex::in_memory) by the same per-peptide search the forward pass runs -- search_peptide or
+/// the user's queries: PepIndex::for_queries) by the same per-peptide search the forward pass runs -- search_peptide or
 /// indel_search_peptide, at the queries index's own k. Only hits are returned: the entries
 /// stay in the mmap and misses never leave Rust, so the cost follows the hits, not the
 /// (possibly million-entry) proteome. Rows come out in protein order.

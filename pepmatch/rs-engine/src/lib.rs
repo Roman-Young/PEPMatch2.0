@@ -73,16 +73,22 @@ fn rs_short_lengths(pepidx_path: &str, min_len: usize, max_len: usize) -> Vec<(u
     matching::run_short_lengths(pepidx_path, min_len, max_len)
 }
 
-/// The reverse search's index of the queries at one k, built in memory and dropped with this
-/// object: protein n + 1 is sequences[n]. Nothing is written to disk.
+/// The reverse search's index of the queries at one k, dropped with this object: protein n + 1
+/// is sequences[n]. Built in memory; past `sort_limit` k-mer occurrences (default: where
+/// preprocessing turns to its batched build) it is written to `spill_path` instead, when one
+/// is given, and mapped from there -- the caller removes that file once this object is gone.
 #[pyclass(frozen)]
 struct QueriesIndex {
     index: matching::PepIndex,
 }
 
 #[pyfunction]
-fn rs_queries_index(py: Python<'_>, sequences: Vec<String>, k: usize) -> QueriesIndex {
-    QueriesIndex { index: py.allow_threads(|| matching::PepIndex::in_memory(&sequences, k)) }
+#[pyo3(signature = (sequences, k, spill_path=None, sort_limit=None))]
+fn rs_queries_index(
+    py: Python<'_>, sequences: Vec<String>, k: usize, spill_path: Option<String>, sort_limit: Option<usize>,
+) -> PyResult<QueriesIndex> {
+    let index = py.allow_threads(|| matching::PepIndex::for_queries(&sequences, k, spill_path.as_deref(), sort_limit));
+    Ok(QueriesIndex { index: index.map_err(value_error)? })
 }
 
 /// Searches the proteins of `proteome_path` with `min_len <= length < max_len` against the
