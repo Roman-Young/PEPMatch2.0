@@ -583,6 +583,8 @@ class Matcher:
       epitopes = [
         (qid, residues) for qid, residues in self.discontinuous_epitopes.items()
       ]
+      print(f"Searching {_count(len(epitopes), 'discontinuous epitope')} against {self.proteome_name} "
+            f"(max_mismatches={self.max_mismatches})...")
       results = rs_discontinuous(pepidx_path, epitopes, self.max_mismatches)
       discontinuous_df = self._to_dataframe(results, [pepidx_path])
       if self.reverses:   # epitopes are searched forward only; the columns keep the concat aligned
@@ -640,15 +642,20 @@ class Matcher:
       counted = df.filter(pl.col('Count') > 0).select(*key, 'Count')
       queries = pl.DataFrame(self.query, schema={'Query ID': pl.Utf8, 'Query Sequence': pl.Utf8}, orient='row')
       matched = queries.join(counted, on=['Query ID', 'Query Sequence'], how='semi').height
+      forward, reverse = (int(df[c].sum() or 0) if df.height else 0 for c in ('Forward', 'Reverse'))
       print(f'Count done in {elapsed(start)}: {matched:,} of {total:,} queries matched, '
-            f'{int(counted["Count"].sum() or 0):,} hits')
+            f'{_count(int(counted["Count"].sum() or 0), "hit")} ({forward:,} forward, {reverse:,} reverse)')
     else:
       # Every query that found nothing has exactly one row with no Matched Sequence.
       total = len(self.query) + len(self.discontinuous_epitopes) + len(self.unsearchable)
       misses = df['Matched Sequence'].null_count() if df.height else total
       hits = df.height - df['Matched Sequence'].null_count() if df.height else 0
+      split = ''
+      if self.reverses:   # every hit row is forward or reverse
+        reverse = int((df['Direction'] == 'reverse').sum()) if 'Direction' in df.columns else 0
+        split = f' ({hits - reverse:,} forward, {reverse:,} reverse)'
       print(f'Search done in {elapsed(start)}: {total - misses:,} of {total:,} queries matched, '
-            f'{hits:,} hits')
+            f'{_count(hits, "hit")}{split}')
     return df
 
   def _finish(self, df):
@@ -684,7 +691,7 @@ class Matcher:
     paths = [self._index(k) for k in ks]
     per_k = Counter(slots)
     for slot, k in enumerate(ks):
-      print(f"{action} {per_k[slot]} peptides against {self.proteome_name} (k={k}, "
+      print(f"{action} {_count(per_k[slot], 'peptide')} against {self.proteome_name} (k={k}, "
             f"{'max_indels' if is_indels else 'max_mismatches'}={edits})...")
     return paths, slots
 
@@ -814,6 +821,8 @@ class Matcher:
     # entries crosses into Python.
     lengths = rs_short_lengths(pepidx_path, MIN_TARGET_LEN, longest)
     if not lengths:
+      print(f"No entries of {self.proteome_name} are {MIN_TARGET_LEN}+ aa and shorter than the longest query "
+            f"({longest} aa), so none is searched inside the queries")
       return None
     # A query can hold only entries shorter than itself.
     shortest = lengths[0][0]
@@ -837,9 +846,9 @@ class Matcher:
         # protein number n + 1 is query searched[n]
         f.writelines(f'>{n + 1}\n{self.query[i][1]}\n' for n, i in enumerate(searched))
 
-      print(f"{action} {sum(count for _, count in lengths)} entries of {self.proteome_name} "
+      print(f"{action} {_count(sum(count for _, count in lengths), 'entry', 'entries')} of {self.proteome_name} "
             f"({MIN_TARGET_LEN}+ aa, shorter than the longest query) inside the queries "
-            f"({'max_indels' if is_indels else 'max_mismatches'}={edits})...")
+            f"(k={','.join(str(k) for k, _, _ in groups)}, {'max_indels' if is_indels else 'max_mismatches'}={edits})...")
       for k, lo, hi in groups:
         queries_index = os.path.join(tmp, f'queries_{k}mers.pepidx')
         rs_preprocess(queries_fasta, k, queries_index)
@@ -1021,6 +1030,8 @@ class Matcher:
     past_guarantee, past_lengths = 0, set()
     round_number = 0
     while by_length:
+      searched = sum(len(peptides) for peptides in by_length.values())
+      before_round = len(exhausted)
       calls = ({}, {})   # [is_indels]: budget -> the peptides searched at it
       for length, peptides in by_length.items():
         searches = rounds[length][round_number]
@@ -1052,7 +1063,9 @@ class Matcher:
         else:
           del by_length[length]
       remaining = sum(len(peptides) for peptides in by_length.values())
-      print(f"  -> round {round_number + 1}: {remaining} remaining")
+      out_of_rounds = len(exhausted) - before_round
+      print(f"  -> round {round_number + 1}: {len(matched):,} of {searched:,} matched"
+            + (f", {out_of_rounds:,} with no match" if out_of_rounds else "") + f", {remaining:,} left")
       round_number += 1
     if past_guarantee:
       # A peptide of length L has L // 2 disjoint 2-mers, so up to L // 2 - 1 edits one of
@@ -1081,6 +1094,9 @@ class Matcher:
     pepidx_path = self._index(2)
     epitopes = list(self.discontinuous_epitopes.items())
     budget = self.mismatch_cap if self.mismatch_cap is not None else max(len(r) for _, r in epitopes)
+    within = ('exact only' if self.mismatch_cap == 0 else 'fewest mismatches'
+              + (f', up to {self.mismatch_cap:,}' if self.mismatch_cap is not None else ''))
+    print(f"Searching {_count(len(epitopes), 'discontinuous epitope')} against {self.proteome_name} ({within})...")
     winners = []
     for start in range(0, len(epitopes), chunk):
       ep, prot, mm = rs_discontinuous_fewest(pepidx_path, [r for _, r in epitopes[start:start + chunk]], budget)

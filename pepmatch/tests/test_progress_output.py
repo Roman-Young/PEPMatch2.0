@@ -34,7 +34,7 @@ def test_a_first_search_reports_queries_proteome_index_builds_and_results(fasta,
   assert f'Proteome: p ({fasta}), 2 proteins, {len(ALPHA) + len(BETA)} residues\n' in out
   assert 'Indexes:  need k=4; found none; building k=4\n' in out
   assert re.search(r'\n  k=4 \(1 of 1\): building\.\.\. done in [\d.]+ s\n', out)
-  assert re.search(r'\nSearch done in [\d.]+ s: 1 of 2 queries matched, 2 hits\n', out)
+  assert re.search(r'\nSearch done in [\d.]+ s: 1 of 2 queries matched, 2 hits \(2 forward, 0 reverse\)\n', out)
   # the order a reader follows
   assert out.index('Queries:') < out.index('Proteome:') < out.index('Indexes:') < out.index('Search done')
 
@@ -89,7 +89,7 @@ def test_counts_report_the_hits_counted(fasta, tmp_path, capsys):
   search(fasta, tmp_path, ['MKTAYIAKQRQISFVKSHF', 'CCCCCCCCCCCC'], counts_only=True)
   out = capsys.readouterr().out
   assert 'Queries:  2 peptides (12-19 aa), counts up to 0 mismatches\n' in out
-  assert re.search(r'\nCount done in [\d.]+ s: 1 of 2 queries matched, 2 hits\n', out)
+  assert re.search(r'\nCount done in [\d.]+ s: 1 of 2 queries matched, 2 hits \(2 forward, 0 reverse\)\n', out)
 
 
 def test_set_aside_and_discontinuous_queries_are_counted(fasta, tmp_path, capsys):
@@ -136,17 +136,18 @@ def test_counts_neither_builds_for_nor_counts_epitopes(fasta, tmp_path, capsys):
   out = capsys.readouterr().out
   assert 'Queries:  1 peptide (9 aa), 1 discontinuous epitope (not counted), counts up to 0 mismatches\n' in out
   assert 'Indexes:  need k=5; found none; building k=5\n' in out
-  assert re.search(r'\nCount done in [\d.]+ s: 1 of 1 queries matched, 2 hits\n', out)
+  assert re.search(r'\nCount done in [\d.]+ s: 1 of 1 queries matched, 2 hits \(2 forward, 0 reverse\)\n', out)
 
 
-@pytest.mark.parametrize('kwargs, hits', [({}, 4), ({'best_match': True}, 2), ({'counts_only': True}, 4)])
+@pytest.mark.parametrize('kwargs, hits', [({}, r'4 hits \(4 forward, 0 reverse\)'), ({'best_match': True}, '2 hits'),
+                                           ({'counts_only': True}, r'4 hits \(4 forward, 0 reverse\)')])
 def test_repeated_queries_are_counted_once_per_position(fasta, tmp_path, capsys, kwargs, hits):
   # Two records with the same ID and sequence are two queries, as the table shows them.
   queries = tmp_path / 'q.fasta'
   queries.write_text('>a\nMKTAYIAKQ\n>a\nMKTAYIAKQ\n>b\nCCCCCCCCC\n')
   search(fasta, tmp_path, str(queries), **kwargs)
   out = capsys.readouterr().out
-  assert re.search(rf' done in [\d.]+ s: 2 of 3 queries matched, {hits} hits\n', out)
+  assert re.search(rf' done in [\d.]+ s: 2 of 3 queries matched, {hits}\n', out)
 
 
 @pytest.mark.parametrize('seconds, text', [(95.2, '1 min 35 s'), (119.6, '2 min 0 s'), (179.7, '3 min 0 s')])
@@ -203,3 +204,104 @@ def test_a_one_protein_proteome_says_protein(tmp_path, capsys):
   path.write_text(f'>sp|P1|P1 A OS=Test OX=1 GN=A PE=1 SV=1\n{ALPHA}\n')
   search(path, tmp_path, ['MKTAYIAK'])
   assert f'Proteome: one ({path}), 1 protein, {len(ALPHA)} residues\n' in capsys.readouterr().out
+
+
+# One terminal test per mode: everything a run prints after its proteome and index lines, in
+# order. Two short entries (KTAYIAKQ inside the first query, SRQLEER inside the last) give the
+# reverse search something to find; the third query is in no protein.
+QUERIES = ['MKTAYIAKQRQISF', 'LSRVGDGTQDNLSGAEKA', 'CCCCCCCCCC', 'SRQLEERLGLIE']
+SHORT = '>sp|P3|P3 C OS=Test OX=1 GN=C PE=1 SV=1\nKTAYIAKQ\n>sp|P4|P4 D OS=Test OX=1 GN=D PE=1 SV=1\nSRQLEER\n'
+REVERSE = 'of p (5+ aa, shorter than the longest query) inside the queries'
+ROUNDS = [
+  'Searching 4 peptides against p (k=5, max_mismatches=0)...',
+  '  -> round 1: 3 of 4 matched, 1 left',
+  'Searching 1 peptide against p (k=5, max_mismatches=1)...',
+  'Searching 1 peptide against p (k=5, max_indels=1)...',
+  '  -> round 2: 0 of 1 matched, 1 left',
+  'Searching 1 peptide against p (k=3, max_mismatches=2)...',
+  'Searching 1 peptide against p (k=3, max_indels=2)...',
+]
+
+
+def lineup(out):
+  """The lines a run prints after Proteome / Indexes and the builds, times masked."""
+  lines = [line for line in out.splitlines() if not line.startswith(('Proteome:', 'Indexes:', '  k='))]
+  return [re.sub(r'done in [\d.]+ s', 'done in T', line) for line in lines]
+
+
+@pytest.mark.parametrize('kwargs, queries, expected', [
+  ({}, QUERIES, [
+    'Queries:  4 peptides (10-18 aa), exact',
+    'Searching 4 peptides against p (k=5, max_mismatches=0)...',
+    f'Searching 2 entries {REVERSE} (k=5, max_mismatches=0)...',   # k = length // 1, capped at 5
+    'Search done in T: 3 of 4 queries matched, 6 hits (4 forward, 2 reverse)',
+  ]),
+  ({'max_mismatches': 1}, QUERIES, [
+    'Queries:  4 peptides (10-18 aa), up to 1 mismatch',
+    'Searching 4 peptides against p (k=5, max_mismatches=1)...',
+    f'Searching 2 entries {REVERSE} (k=3,4, max_mismatches=1)...',
+    'Search done in T: 3 of 4 queries matched, 6 hits (4 forward, 2 reverse)',
+  ]),
+  ({'max_indels': 1}, QUERIES, [
+    'Queries:  4 peptides (10-18 aa), up to 1 indel',
+    'Searching 4 peptides against p (k=5, max_indels=1)...',
+    f'Searching 2 entries {REVERSE} (k=3,4, max_indels=1)...',
+    'Search done in T: 3 of 4 queries matched, 6 hits (4 forward, 2 reverse)',
+  ]),
+  ({'max_mismatches': 1}, QUERIES + ['M5, K6, T7', 'W99, K100'], [
+    'Queries:  4 peptides (10-18 aa), 2 discontinuous epitopes, up to 1 mismatch',
+    'Searching 4 peptides against p (k=5, max_mismatches=1)...',
+    f'Searching 2 entries {REVERSE} (k=3,4, max_mismatches=1)...',
+    'Searching 2 discontinuous epitopes against p (max_mismatches=1)...',
+    'Search done in T: 4 of 6 queries matched, 8 hits (6 forward, 2 reverse)',
+  ]),
+  ({'counts_only': True, 'max_mismatches': 1}, QUERIES, [
+    'Queries:  4 peptides (10-18 aa), counts up to 1 mismatch',
+    'Counting 4 peptides against p (k=5, max_mismatches=1)...',
+    f'Counting 2 entries {REVERSE} (k=3,4, max_mismatches=1)...',
+    'Count done in T: 3 of 4 queries matched, 6 hits (4 forward, 2 reverse)',
+  ]),
+  ({'counts_only': True, 'max_indels': 1}, QUERIES, [
+    'Queries:  4 peptides (10-18 aa), counts up to 1 indel',
+    'Counting 4 peptides against p (k=5, max_indels=1)...',
+    f'Counting 2 entries {REVERSE} (k=3,4, max_indels=1)...',
+    'Count done in T: 3 of 4 queries matched, 6 hits (4 forward, 2 reverse)',
+  ]),
+  ({'best_match': True, 'max_mismatches': 2}, QUERIES + ['M5, K6, A7'], [
+    'Queries:  4 peptides (10-18 aa), 1 discontinuous epitope, best match (fewest edits: up to 2 mismatches or up to 2 indels)',
+    *ROUNDS,
+    '  -> round 3: 0 of 1 matched, 1 with no match, 0 left',
+    'Searching 1 discontinuous epitope against p (fewest mismatches, up to 2)...',
+    '1 query had no match within 2 mismatches / 2 indels: 3',
+    'Search done in T: 4 of 5 queries matched, 4 hits',
+  ]),
+], ids=['exact', 'mismatches', 'indels', 'epitopes', 'counts', 'counts-indels', 'best-match'])
+def test_each_mode_prints_its_lineup(tmp_path, capsys, kwargs, queries, expected):
+  fasta = tmp_path / 'p.fasta'
+  fasta.write_text(f'>sp|P1|P1 A OS=Test OX=1 GN=A PE=1 SV=1\n{ALPHA}\n>sp|P2|P2 B OS=Test OX=1 GN=B PE=1 SV=1\n{BETA}\n'
+                   + SHORT)
+  search(fasta, tmp_path, queries, **kwargs)
+  assert lineup(capsys.readouterr().out) == expected
+
+
+def test_a_reverse_search_with_nothing_to_search_says_so(fasta, tmp_path, capsys):
+  # No entry of 5+ aa is shorter than the 18-mer: the reverse search is skipped, out loud.
+  search(fasta, tmp_path, QUERIES)
+  assert lineup(capsys.readouterr().out) == [
+    'Queries:  4 peptides (10-18 aa), exact',
+    'Searching 4 peptides against p (k=5, max_mismatches=0)...',
+    'No entries of p are 5+ aa and shorter than the longest query (18 aa), so none is searched inside the queries',
+    'Search done in T: 3 of 4 queries matched, 4 hits (4 forward, 0 reverse)',
+  ]
+
+
+def test_uncapped_best_match_says_how_its_epitopes_are_searched(fasta, tmp_path, capsys):
+  search(fasta, tmp_path, ['M5, K6, T7', 'W99, K100'], best_match=True)
+  assert lineup(capsys.readouterr().out) == [
+    'Queries:  2 discontinuous epitopes, best match (fewest mismatches)',
+    'Searching 2 discontinuous epitopes against p (fewest mismatches)...',
+    '1 discontinuous epitope had no match (no protein reaches all its positions): 2',   # IDs are positions
+    'Search done in T: 1 of 2 queries matched, 1 hit',
+  ]
+  search(fasta, tmp_path, ['M5, K6, T7'], best_match=True, max_mismatches=0)
+  assert 'Searching 1 discontinuous epitope against p (exact only)...' in capsys.readouterr().out

@@ -1,3 +1,4 @@
+import re
 import pytest
 import polars as pl
 import polars.testing as plt
@@ -115,6 +116,13 @@ def hits(df):
 FWD = ('forward', None)
 
 
+def assert_skipped(out):
+  """The reverse search did not run, and the terminal says why."""
+  assert 'aa, shorter than the longest query) inside the queries' not in out
+  assert re.search(r'\nNo entries of db are 5\+ aa and shorter than the longest query \(\d+ aa\), '
+                   r'so none is searched inside the queries\n', out)
+
+
 def rev(start, end):
   """Direction and Query Span of a reverse hit covering query positions start-end."""
   return ('reverse', f'{start}-{end}')
@@ -137,12 +145,13 @@ def test_entries_below_the_floor_are_not_searched_in_reverse(tmp_path, capsys, t
   # 4 residues or fewer: skipped (MIN_TARGET_LEN = 5, pending Dan's confirmation).
   df = search(tmp_path, {'T': target, 'L': 'GGGG' + QUERY + 'GGGG'})
   assert [h[0] for h in hits(df)] == ['L.1']
-  assert 'inside the queries' not in capsys.readouterr().out
+  assert_skipped(capsys.readouterr().out)
 
 
 def test_the_progress_line_names_the_floor(tmp_path, capsys):
   search(tmp_path, {'T': QUERY[2:12]})
-  assert 'Searching 1 entries of db (5+ aa, shorter than the longest query) inside the queries' in capsys.readouterr().out
+  assert 'Searching 1 entry of db (5+ aa, shorter than the longest query) inside the queries (k=5, max_mismatches=0)...' \
+    in capsys.readouterr().out
 
 
 @pytest.mark.parametrize('target, mismatches, positions, q_start, q_end', [
@@ -285,7 +294,7 @@ def test_file_output_carries_query_span(tmp_path, fmt):
 ])
 def test_no_reverse_search_when_no_entry_is_short_enough(monkeypatch, tmp_path, capsys, entries, query):
   on = search(tmp_path, entries, query=query)
-  assert 'inside the queries' not in capsys.readouterr().out
+  assert_skipped(capsys.readouterr().out)
   plt.assert_frame_equal(on, forward_only(monkeypatch, tmp_path, entries, query=query))
 
 
@@ -398,7 +407,8 @@ def test_best_match_does_not_search_in_reverse(tmp_path, capsys):
 def test_counts_count_reverse_hits(tmp_path, capsys):
   df = search(tmp_path, {'T': QUERY[2:12]}, counts_only=True)
   assert df.select('Mismatches', 'Count', 'Forward', 'Reverse').rows() == [(0, 1, 0, 1)]
-  assert 'Counting 1 entries of db (5+ aa, shorter than the longest query) inside the queries' in capsys.readouterr().out
+  assert 'Counting 1 entry of db (5+ aa, shorter than the longest query) inside the queries (k=5, max_mismatches=0)...' \
+    in capsys.readouterr().out
 
 
 def test_the_short_targets_option_is_gone(tmp_path):

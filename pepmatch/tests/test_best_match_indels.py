@@ -197,8 +197,8 @@ def test_the_queries_line_names_both_ceilings(fasta, tmp_path, capsys, kwargs, m
 def test_each_search_line_says_which_kind_it_is(fasta, tmp_path, capsys):
   best(fasta, tmp_path, [DELETION])
   out = capsys.readouterr().out
-  assert 'Searching 1 peptides against p (k=5, max_mismatches=1)...' in out
-  assert 'Searching 1 peptides against p (k=5, max_indels=1)...' in out
+  assert 'Searching 1 peptide against p (k=5, max_mismatches=1)...' in out
+  assert 'Searching 1 peptide against p (k=5, max_indels=1)...' in out
 
 
 def test_epitopes_and_set_aside_queries_with_an_indel_ceiling(fasta, tmp_path):
