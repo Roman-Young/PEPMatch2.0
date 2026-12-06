@@ -527,17 +527,16 @@ class Matcher:
     # starts the next query's run (identical neighbouring queries share one, as in
     # _merge_short_targets). Forward rows sort at 2 * run; a miss goes at 2 * run - 1, just
     # before the run of the first searchable query after it, or after the last run.
-    runs, run = [], -1
-    for i, query in enumerate(self.query):
-      run += i == 0 or query != self.query[i - 1]
-      runs.append(run)
+    runs = self._query_runs()['_run']
     same = pl.struct('Query ID', 'Query Sequence')
     df = df.with_columns(_order=(same.ne_missing(same.shift(1)).cum_sum().cast(pl.Int64) - 1) * 2)
     if df['_order'].max() != 2 * runs[-1]:   # not one run per query: keep the misses last
       return pl.concat([df.drop('_order'), misses], how='vertical_relaxed')
-    order = [2 * runs[before] - 1 if before < len(runs) else 2 * runs[-1] + 1
-             for _, _, _, before in unsearchable]
-    misses = misses.with_columns(pl.Series('_order', order, dtype=pl.Int64))
+    before = pl.Series([before for _, _, _, before in unsearchable], dtype=pl.Int64)
+    last = len(runs) - 1
+    misses = misses.with_columns(_order=pl.when(before <= last)
+                                 .then(2 * runs.gather(before.clip(upper_bound=last)) - 1)
+                                 .otherwise(2 * runs[-1] + 1))
     return pl.concat([df, misses], how='vertical_relaxed').sort('_order', maintain_order=True).drop('_order')
 
   def index_ks(self):
@@ -860,7 +859,8 @@ class Matcher:
     """The reverse search's hits (_run_reverse_search), or None when there are none: one row
     per hit, sorted by query, entry, then place in the query, with _q (0-based place in
     self.query), t_num (entry protein number), t_seq (the entry), win (the query window it
-    aligned to), n (edits), qs / qe (1-based span of the query)."""
+    aligned to), n (edits), qs / qe (1-based span of the query), positions (the Mutated or Indel
+    Positions text, numbered along the query)."""
     is_indels = self.max_indels > 0
     edits = self.max_indels if is_indels else self.max_mismatches
     found = self._run_reverse_search('Searching', lambda proteome, queries, lo, hi: rs_short_target_match(
@@ -868,9 +868,9 @@ class Matcher:
     if found is None:
       return None
     searched, parts = found
-    names = ['t_num', 't_seq', 'win', 'q_num', 'n', 'qs', 'qe']
+    names = ['t_num', 't_seq', 'win', 'q_num', 'n', 'qs', 'qe', 'positions']
     schema = {'t_num': pl.Int64, 't_seq': pl.Utf8, 'win': pl.Utf8, 'q_num': pl.Int64, 'n': pl.Int64,
-              'qs': pl.Int64, 'qe': pl.Int64}
+              'qs': pl.Int64, 'qe': pl.Int64, 'positions': pl.Utf8}
     hits = pl.concat([pl.DataFrame(dict(zip(names, cols)), schema=schema) for cols in parts])
     hits = hits.with_columns(pl.Series(searched, dtype=pl.Int64).gather(hits['q_num'] - 1).alias('_q')).drop('q_num')
     # An entry as long as the query is the forward search's to find.
@@ -884,61 +884,40 @@ class Matcher:
     hits = hits.filter(shorter)
     if not hits.height:
       return None
-    return hits.sort('_q', 't_num', 'qs', 'qe', maintain_order=True).select('_q', 't_num', 't_seq', 'win', 'n', 'qs', 'qe')
+    return hits.sort('_q', 't_num', 'qs', 'qe', maintain_order=True).select(
+      '_q', 't_num', 't_seq', 'win', 'n', 'qs', 'qe', 'positions')
 
   def _short_target_search(self):
     """The reverse search's hits (_reverse_hits) as result rows, reported from the query's
     side: Matched Sequence is the whole entry, Index start/end span all of it, Query start/end
     say where it landed in the query (_merge_short_targets turns them into Query Span), and
-    edit positions are numbered along the query. Returns None when nothing was found."""
+    edit positions are numbered along the query (the engine writes them). Returns None when
+    nothing was found. Built column by column: a hit-heavy search has a row per hit."""
     is_indels = self.max_indels > 0
     found = self._reverse_hits()
     if found is None:
       return None
-    pepidx_path = self._index(min(self.index_ks()))
-    ids, seqs = zip(*self.query)
-    found = found.with_columns(
-      pl.Series(ids, dtype=pl.Utf8).gather(found['_q']).alias('query_id'),
-      pl.Series(seqs, dtype=pl.Utf8).gather(found['_q']).alias('query_seq'),
-    )
-    hits = list(zip(found['_q'] + 1, found['t_num'], found['qs'], found['qe'], found['query_id'],
-                    found['query_seq'], found['t_seq'], found['win'], found['n']))
-
-    labels = {}
-    positions = []
-    for _, _, qs, _, _, _, t_seq, win, _ in hits:
-      if is_indels:
-        # Labelled on the query window the entry aligned to, so an ambiguous repeat range
-        # stays inside that window, then shifted to count from the query's first residue.
-        key = (win, t_seq, qs)
-        if key not in labels:
-          labels[key] = format_indel_positions(win, t_seq, qs - 1)
-        positions.append(labels[key])
-      else:
-        positions.append('[' + ', '.join(str(qs + i) for i, (a, b) in enumerate(zip(win, t_seq)) if a != b) + ']')
-
-    # Through _to_dataframe for the metadata join and Protein ID versioning, with the
-    # positions already computed: is_indels=False takes them as given, and the two columns
-    # are renamed back for an indel search.
+    query = self._query_runs()[found['_q']]
+    # Through _to_dataframe for the metadata join and Protein ID versioning.
     cols = (
-      [h[4] for h in hits], [h[5] for h in hits], [h[6] for h in hits], [h[1] for h in hits],
-      [h[8] for h in hits], positions, [1] * len(hits), [len(h[6]) for h in hits],
+      query['Query ID'], query['Query Sequence'], found['t_seq'], found['t_num'], found['n'],
+      found['positions'], pl.repeat(1, found.height, dtype=pl.Int64, eager=True),
+      found['t_seq'].str.len_chars(),
     )
-    df = self._to_dataframe(cols, [pepidx_path])
-    if is_indels:
-      df = df.rename({'Mismatches': 'Indels', 'Mutated Positions': 'Indel Positions'})
-    # The query run each hit belongs to, numbered as _merge_short_targets numbers the forward
-    # rows: consecutive identical (ID, sequence) queries share one.
-    runs, run = [], -1
-    for i, query in enumerate(self.query):
-      run += i == 0 or query != self.query[i - 1]
-      runs.append(run)
+    df = self._to_dataframe(cols, [self._index(min(self.index_ks()))], is_indels)
     return df.with_columns(
-      pl.Series('Query start', [h[2] for h in hits], dtype=pl.Int64),
-      pl.Series('Query end', [h[3] for h in hits], dtype=pl.Int64),
+      found['qs'].alias('Query start'), found['qe'].alias('Query end'),
     ).select(_after_index_end(self._final_columns(is_indels), ['Query start', 'Query end'])).with_columns(
-      pl.Series('_run', [runs[h[0] - 1] for h in hits], dtype=pl.Int64),
+      query['_run'],
     )
+
+  def _query_runs(self):
+    """self.query as a frame (Query ID, Query Sequence, _run), _run numbering the query runs
+    as the result rows number them (_merge_short_targets, _add_unsearchable_misses):
+    consecutive identical (ID, sequence) queries share one."""
+    queries = pl.DataFrame(self.query, schema={'Query ID': pl.Utf8, 'Query Sequence': pl.Utf8}, orient='row')
+    same = pl.struct('Query ID', 'Query Sequence')
+    return queries.with_columns(_run=same.ne_missing(same.shift(1)).cum_sum().cast(pl.Int64) - 1)
 
   def _merge_short_targets(self, forward, short):
     """Add the reverse hits to the forward results without changing any forward row, and give
@@ -1115,16 +1094,12 @@ class Matcher:
       winners.append(first_per_query(ties, ['Mismatches', *(f'_tie{i}' for i in range(len(TIE_BREAKERS)))],
                                      [False, *(d for _, d in TIE_BREAKERS)]).select('Query ID', 'protein_num'))
     winners = pl.concat(winners)
-    found = dict(zip(winners['Query ID'].to_list(), winners['protein_num'].to_list()))
-    picks = [(qid, residues, found[i]) for i, (qid, residues) in enumerate(epitopes) if i in found]
-    missed = [(qid, ', '.join(f'{r}{p}' for r, p in residues))
-              for i, (qid, residues) in enumerate(epitopes) if i not in found]
-    rows = self._to_dataframe(rs_discontinuous_rows(pepidx_path, picks), [pepidx_path])
-    order = [i for i in range(len(epitopes)) if i in found] + [i for i in range(len(epitopes)) if i not in found]
-    df = pl.concat([rows, self._miss_rows(missed)], how='vertical_relaxed')
-    df = df.with_columns(pl.Series('_order', order, dtype=pl.Int64)).sort('_order').drop('_order')
-    if missed:
-      self._epitope_no_match = (len(missed), [qid for qid, _ in missed[:10]])
+    # One row per epitope in order, the misses included, built by the engine.
+    df = self._to_dataframe(rs_discontinuous_rows(pepidx_path, epitopes, winners['Query ID'].to_list(),
+                                                  winners['protein_num'].to_list()), [pepidx_path])
+    missed = df.filter(pl.col('Matched Sequence').is_null())['Query ID']
+    if missed.len():
+      self._epitope_no_match = (missed.len(), missed.head(10).to_list())
     return best_match_layout(df)
 
   def _say_no_match(self, n, first_ids):
@@ -1218,7 +1193,7 @@ class Matcher:
     pos_col = 'Indel Positions' if is_indels else 'Mutated Positions'
     final_columns = self._final_columns(is_indels)
 
-    if not qid:
+    if not len(qid):   # lists from the engine, or Series
       schema = {c: pl.Utf8 for c in final_columns}
       for c in (edit_col, 'Index start', 'Index end', 'Protein Existence Level', 'Gene Priority'):
         schema[c] = pl.Int64

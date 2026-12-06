@@ -7,6 +7,7 @@ import random
 import pytest
 from pepmatch._rs import (rs_preprocess, rs_short_proteins, rs_short_lengths, rs_short_target_match,
                           rs_short_target_counts, rs_match, rs_indel_match)
+from pepmatch.matcher import format_indel_positions
 
 AMINO_ACIDS = 'ACDEFGHIKLMNPQRSTVWY'
 REPEATS = ['AAAAAA', 'EKEKEK', 'QQQQ', 'LSLSLS', 'GGGGG']
@@ -71,6 +72,12 @@ def _reference(proteome_idx, queries_idx, lo, hi, k, edits, indels):
   return sorted((int(i), s, w, q, e, a, b) for i, s, w, q, e, a, b in zip(ids, seq, win, qnum, n, qs, qe) if w is not None)
 
 
+def _positions(window, entry, start, indels):
+  if indels:
+    return format_indel_positions(window, entry, start - 1)
+  return '[' + ', '.join(str(start + i) for i, (a, b) in enumerate(zip(window, entry)) if a != b) + ']'
+
+
 @pytest.mark.parametrize('mode', MODES)
 @pytest.mark.parametrize('seed', range(4))
 def test_fused_search_returns_the_composite_hits(tmp_path, mode, seed):
@@ -94,8 +101,11 @@ def test_fused_search_returns_the_composite_hits(tmp_path, mode, seed):
     rs_preprocess(str(queries_fa), k, queries_idx)
     for lo, hi in ranges:
       fused = rs_short_target_match(proteome_idx, queries_idx, lo, hi, edits, indels)
-      got = sorted(zip(*fused))
+      got = sorted(zip(*fused[:7]))
       assert got == _reference(proteome_idx, queries_idx, lo, hi, k, edits, indels), (k, lo, hi)
+      # The positions column: numbered along the query, as the Python it replaced wrote it.
+      for _, entry, window, _, _, start, _, positions in zip(*fused):
+        assert positions == _positions(window, entry, start, indels), (window, entry, start)
       total += len(got)
   assert total > 0   # the corpus plants windows of the queries, so a mode that finds nothing is broken
 
@@ -108,7 +118,7 @@ def test_fused_search_reports_rows_in_entry_order(tmp_path):
   _write(tmp_path / 'q.fasta', queries)
   rs_preprocess(str(tmp_path / 'p.fasta'), 2, str(tmp_path / 'p.pepidx'))
   rs_preprocess(str(tmp_path / 'q.fasta'), 2, str(tmp_path / 'q.pepidx'))
-  nums, seqs, wins, qnums, n, qs, qe = rs_short_target_match(
+  nums, seqs, wins, qnums, n, qs, qe, _ = rs_short_target_match(
     str(tmp_path / 'p.pepidx'), str(tmp_path / 'q.pepidx'), 2, 12, 0, False)
   assert nums == [1, 3, 4, 5]
   assert seqs == wins == ['WQMK', 'RRHF', 'LATG', 'PQRS']
@@ -151,7 +161,7 @@ def test_the_tally_counts_the_hits_the_search_reports_as_reverse(tmp_path, mode,
     rs_preprocess(str(queries_fa), k, queries_idx)
     for lo, hi in [(5, longest), (2, longest), (6, 9)]:
       want, chance, chance_lens = {}, 0, set()
-      for _, t, _, q, n, qs, qe in zip(*rs_short_target_match(proteome_idx, queries_idx, lo, hi, edits, indels)):
+      for _, t, _, q, n, qs, qe, _ in zip(*rs_short_target_match(proteome_idx, queries_idx, lo, hi, edits, indels)):
         length = len(queries[q - 1])
         if len(t) < length and (qs, qe) != (1, length):
           want[(q, n)] = want.get((q, n), 0) + 1

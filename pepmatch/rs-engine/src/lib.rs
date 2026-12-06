@@ -44,10 +44,13 @@ fn rs_discontinuous_fewest(pepidx_path: &str, epitopes: Vec<Vec<(char, usize)>>,
     matching::run_discontinuous_fewest(pepidx_path, epitopes, max_mismatches)
 }
 
-/// Best match: the row for each picked (Query ID, epitope, protein number).
+/// Best match: one row per (Query ID, epitope), in order; epitope `winners[i]` matched in
+/// protein `proteins[i]`, the rest miss rows (see matching::run_discontinuous_rows).
 #[pyfunction]
-fn rs_discontinuous_rows(pepidx_path: &str, picks: Vec<(String, Vec<(char, usize)>, u32)>) -> matching::Columns {
-    matching::run_discontinuous_rows(pepidx_path, picks)
+fn rs_discontinuous_rows(
+    pepidx_path: &str, epitopes: Vec<(String, Vec<(char, usize)>)>, winners: Vec<u32>, proteins: Vec<u32>,
+) -> matching::Columns {
+    matching::run_discontinuous_rows(pepidx_path, epitopes, winners, proteins)
 }
 
 /// Metadata for `protein_nums` (1-based FASTA ordinals in this index), or for every protein
@@ -116,6 +119,13 @@ fn rs_indel_positions(pairs: Vec<(String, String)>) -> Vec<String> {
     pairs.iter().map(|(q, m)| matching::indel_positions(q.as_bytes(), m.as_bytes())).collect()
 }
 
+/// A reverse hit's edit positions for each (query window, entry, window start), numbered along
+/// the query as the short-target search reports them (matching::reverse_positions).
+#[pyfunction]
+fn rs_reverse_positions(hits: Vec<(String, String, usize)>, indels: bool) -> Vec<String> {
+    hits.iter().map(|(window, entry, start)| matching::reverse_positions(window, entry, *start, indels)).collect()
+}
+
 #[pymodule]
 fn _rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(rs_version, m)?)?;
@@ -132,5 +142,6 @@ fn _rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(rs_match_counts, m)?)?;
     m.add_function(wrap_pyfunction!(rs_indel_match, m)?)?;
     m.add_function(wrap_pyfunction!(rs_indel_positions, m)?)?;
+    m.add_function(wrap_pyfunction!(rs_reverse_positions, m)?)?;
     Ok(())
 }

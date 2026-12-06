@@ -202,3 +202,54 @@ def test_more_than_two_edits_is_empty_and_quick(n):
   query = 'A' * 40
   assert rs_indel_positions([(query, query[:-n]), (query[:-n], query), ('ACDEFGHIKL', 'ACGHIKL')]) \
     == ['[]', '[]', '[]']
+
+
+# The short-target search writes its reverse rows' positions in the engine too
+# (rs_reverse_positions is the function it calls per hit), numbered along the query from the
+# window's start. These are the Python formulas it replaced.
+from pepmatch._rs import rs_reverse_positions  # noqa: E402
+
+
+def _reverse_reference(window, entry, start, indels):
+  if indels:
+    return format_indel_positions(window, entry, start - 1)
+  return '[' + ', '.join(str(start + i) for i, (a, b) in enumerate(zip(window, entry)) if a != b) + ']'
+
+
+@pytest.mark.parametrize('indels', [False, True])
+@pytest.mark.parametrize('seed', range(3))
+def test_reverse_positions_equal_the_python_they_replaced(seed, indels):
+  rng = random.Random(seed)
+  hits = []
+  for _ in range(3000):
+    L = rng.randint(5, 25)
+    # A non-ASCII residue now and then: the reference counts characters, not bytes.
+    pool = rng.choice(['AAKKL', 'AK', 'GGGGS', AMINO_ACIDS, AMINO_ACIDS + 'é'])
+    window = ''.join(rng.choice(pool) for _ in range(L))
+    chars = list(window)
+    n = rng.choice((0, 1, 2))
+    if not indels:
+      for i in rng.sample(range(L), n):
+        chars[i] = rng.choice(pool)
+    elif rng.random() < 0.5:
+      for i in sorted(rng.sample(range(L), n), reverse=True):
+        del chars[i]
+    else:
+      for _ in range(n):
+        chars.insert(rng.randint(0, len(chars)), rng.choice(pool))
+    hits.append((window, ''.join(chars), rng.randint(1, 40)))
+  engine = rs_reverse_positions(hits, indels)
+  wrong = [(w, e, s, got, _reverse_reference(w, e, s, indels))
+           for (w, e, s), got in zip(hits, engine) if got != _reverse_reference(w, e, s, indels)]
+  assert not wrong, wrong[:5]
+
+
+@pytest.mark.parametrize('window,entry,start,indels,expected', [
+  ('ACDEFG', 'ACDEFG', 4, False, '[]'),
+  ('ACDEFG', 'AWDEFW', 4, False, '[5, 9]'),
+  ('NALVEATRFC', 'NALVETRFC', 3, True, 'd: A[8]'),
+  ('CAAAD', 'CAAD', 10, True, 'd: A[11,13]'),
+  ('ACDéFG', 'ACDFG', 1, True, 'd: é[4]'),
+])
+def test_reverse_positions_examples(window, entry, start, indels, expected):
+  assert rs_reverse_positions([(window, entry, start)], indels) == [expected]

@@ -310,7 +310,7 @@ fn mutated_positions(peptide: &str, matched: &str) -> String {
 /// which stays in Python as the reference the tests hold this to: query-terminal deletions
 /// and boundary insertions are barred, and an inserted residue's position counts the query
 /// residues before it. See there for how the agreement runs replace trying every combination.
-fn indel_placements(query: &[u8], matched: &[u8]) -> Vec<Vec<(usize, u8)>> {
+fn indel_placements<T: Copy + PartialEq>(query: &[T], matched: &[T]) -> Vec<Vec<(usize, T)>> {
     let n = query.len().abs_diff(matched.len());
     if n == 0 {
         return Vec::new();
@@ -383,8 +383,9 @@ fn place_edits(
 /// Entries of the Indel Positions column as (kind, residues, low, high), a port of
 /// matcher._indel_edits: one edit is one position range; two edits at one site are one chunk,
 /// ranged across the starts that remove the same residues; two apart each get their own range.
-/// The search allows at most two indels.
-fn indel_edits(query: &[u8], matched: &[u8]) -> Vec<(u8, Vec<u8>, usize, usize)> {
+/// The search allows at most two indels. Generic over the residue type: bytes for the forward
+/// search, characters where reverse_positions needs them.
+fn indel_edits<T: Copy + Ord>(query: &[T], matched: &[T]) -> Vec<(u8, Vec<T>, usize, usize)> {
     let placements = indel_placements(query, matched);
     if placements.is_empty() {
         return Vec::new();
@@ -398,7 +399,7 @@ fn indel_edits(query: &[u8], matched: &[u8]) -> Vec<(u8, Vec<u8>, usize, usize)>
         let (low, high) = range(0);
         return vec![(kind, vec![placements[0][0].1], low, high)];
     }
-    let mut chunks: Vec<(usize, Vec<u8>)> = placements
+    let mut chunks: Vec<(usize, Vec<T>)> = placements
         .iter()
         .filter(|p| if kind == b'd' { p[1].0 == p[0].0 + 1 } else { p[1].0 == p[0].0 })
         .map(|p| (p[0].0, vec![p[0].1, p[1].1]))
@@ -406,7 +407,7 @@ fn indel_edits(query: &[u8], matched: &[u8]) -> Vec<(u8, Vec<u8>, usize, usize)>
     chunks.sort();
     chunks.dedup();
     if !chunks.is_empty() {
-        let mut entries: Vec<(u8, Vec<u8>, usize, usize)> = Vec::new();
+        let mut entries: Vec<(u8, Vec<T>, usize, usize)> = Vec::new();
         for (start, residues) in chunks {
             match entries.last_mut() {
                 Some(last) if last.1 == residues && last.3 + 1 == start => last.3 = start,
@@ -428,6 +429,12 @@ fn indel_edits(query: &[u8], matched: &[u8]) -> Vec<(u8, Vec<u8>, usize, usize)>
 /// two edits is `[]`: the search never allows it, the format only describes one or two, and
 /// listing the placements grows as C(L, n).
 pub(crate) fn indel_positions(query: &[u8], matched: &[u8]) -> String {
+    indel_positions_at(query, matched, 0, |residues| String::from_utf8_lossy(residues).into_owned())
+}
+
+/// indel_positions with every position shifted by `offset`, as format_indel_positions(query,
+/// matched, offset), for residues of any type that `text` can write.
+fn indel_positions_at<T: Copy + Ord>(query: &[T], matched: &[T], offset: usize, text: impl Fn(&[T]) -> String) -> String {
     if query.len().abs_diff(matched.len()) > 2 {
         return String::from("[]");
     }
@@ -438,15 +445,39 @@ pub(crate) fn indel_positions(query: &[u8], matched: &[u8]) -> String {
     edits
         .iter()
         .map(|(kind, residues, low, high)| {
-            let residues = String::from_utf8_lossy(residues);
+            let residues = text(residues);
             if low == high {
-                format!("{}: {}[{}]", *kind as char, residues, low)
+                format!("{}: {}[{}]", *kind as char, residues, low + offset)
             } else {
-                format!("{}: {}[{},{}]", *kind as char, residues, low, high)
+                format!("{}: {}[{},{}]", *kind as char, residues, low + offset, high + offset)
             }
         })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// A reverse hit's edit positions, numbered along the whole query: `window` is the stretch of
+/// the query the entry aligned to, starting at 1-based `start`. Mismatches list the places that
+/// differ, e.g. `[7, 9]`. Indels are labelled on the window, so an ambiguous repeat range stays
+/// inside it, then shifted to count from the query's first residue. Residues compare as
+/// characters, as in the Python this replaces (bytes when both are ASCII, which is the same).
+pub(crate) fn reverse_positions(window: &str, entry: &str, start: usize, indels: bool) -> String {
+    if !indels {
+        let v: Vec<String> = window
+            .chars()
+            .zip(entry.chars())
+            .enumerate()
+            .filter(|(_, (a, b))| a != b)
+            .map(|(i, _)| (start + i).to_string())
+            .collect();
+        return format!("[{}]", v.join(", "));
+    }
+    if window.is_ascii() && entry.is_ascii() {
+        indel_positions_at(window.as_bytes(), entry.as_bytes(), start - 1, |r| String::from_utf8_lossy(r).into_owned())
+    } else {
+        let (window, entry): (Vec<char>, Vec<char>) = (window.chars().collect(), entry.chars().collect());
+        indel_positions_at(&window, &entry, start - 1, |r| r.iter().collect())
+    }
 }
 
 /// Reported coordinates are 1-based and inclusive.
@@ -641,17 +672,31 @@ pub(crate) fn run_discontinuous_fewest(
     (ep, prot, mm)
 }
 
-/// Best match's second step: the row for each (Query ID, epitope, protein number) picked.
-pub(crate) fn run_discontinuous_rows(pepidx_path: &str, picks: Vec<(String, Vec<(char, usize)>, u32)>) -> Columns {
+/// Best match's second step: one row per epitope, in order. Epitope `winners[i]` (0-based) gets
+/// its row in protein `proteins[i]`; an epitope with no winner gets a miss row, the epitope text
+/// as its Query Sequence. The whole result is built here, so no per-epitope work is left to
+/// Python.
+pub(crate) fn run_discontinuous_rows(
+    pepidx_path: &str, epitopes: Vec<(String, Vec<(char, usize)>)>, winners: Vec<u32>, proteins: Vec<u32>,
+) -> Columns {
     let index = PepIndex::open(pepidx_path);
     let seq = &index.mmap[index.seq_offset..index.seq_offset + index.seq_len];
-    let records = picks
+    let mut picked: Vec<Option<u32>> = vec![None; epitopes.len()];
+    for (&epitope, &pn) in winners.iter().zip(&proteins) {
+        picked[epitope as usize] = Some(pn);
+    }
+    let records = epitopes
         .iter()
-        .map(|(query_id, residues, pn)| {
-            let (base, len) = protein_span(&index, *pn as usize);
-            // Never None: each pick is a protein run_discontinuous_fewest found holding the epitope.
-            let mismatches = epitope_mismatches(seq, base, len, residues, usize::MAX).expect("a picked protein holds the epitope");
-            epitope_record(query_id, &epitope_text(residues), residues, seq, base, *pn as usize, mismatches)
+        .zip(picked)
+        .map(|((query_id, residues), pn)| match pn {
+            Some(pn) => {
+                let (base, len) = protein_span(&index, pn as usize);
+                // Never None: each pick is a protein run_discontinuous_fewest found holding the epitope.
+                let mismatches =
+                    epitope_mismatches(seq, base, len, residues, usize::MAX).expect("a picked protein holds the epitope");
+                epitope_record(query_id, &epitope_text(residues), residues, seq, base, pn as usize, mismatches)
+            }
+            None => miss_record(query_id, &epitope_text(residues)),
         })
         .collect();
     unzip_records(records)
@@ -1166,8 +1211,10 @@ pub(crate) fn run_short_lengths(pepidx_path: &str, min_len: usize, max_len: usiz
 }
 
 /// Short-target hits: (entry protein number, entry, query window, query number, edits,
-/// window start, window end), coordinates 1-based inclusive within the query.
-pub(crate) type ShortHitColumns = (Vec<u32>, Vec<String>, Vec<String>, Vec<u32>, Vec<i64>, Vec<i64>, Vec<i64>);
+/// window start, window end, edit positions), coordinates 1-based inclusive within the query
+/// and the positions numbered along it (reverse_positions).
+pub(crate) type ShortHitColumns =
+    (Vec<u32>, Vec<String>, Vec<String>, Vec<u32>, Vec<i64>, Vec<i64>, Vec<i64>, Vec<String>);
 
 /// The reversed half of the short-target search: every protein of `proteome_path` with
 /// `min_len <= length < max_len` is searched, as a peptide, against `queries_path` (an index of
@@ -1186,7 +1233,7 @@ pub(crate) fn run_short_target_match(
     let proteome = PepIndex::open(proteome_path);
     let queries = PepIndex::open(queries_path);
     let ranges = short_protein_ranges(&proteome, min_len, max_len);
-    let hits: Vec<(u32, HitRecord)> = ranges
+    let hits: Vec<(u32, HitRecord, String)> = ranges
         .par_iter()
         .flat_map_iter(|&(num, base, end)| {
             // Same conversion the entries took through rs_short_proteins before this function.
@@ -1196,17 +1243,26 @@ pub(crate) fn run_short_target_match(
             } else {
                 search_peptide("", &entry, queries.k, edits, &queries)
             };
-            records.into_iter().filter(|r| r.matched.is_some()).map(move |r| (num, r))
+            // A hit record fills every field; only miss records leave them None.
+            records
+                .into_iter()
+                .filter(|r| r.matched.is_some())
+                .map(|r| {
+                    let window = r.matched.as_deref().expect("hit has a match");
+                    let start = r.idx_start.expect("hit has a start") as usize;
+                    let positions = reverse_positions(window, &entry, start, indels);
+                    (num, r, positions)
+                })
+                .collect::<Vec<_>>()
         })
         .collect();
 
     let n = hits.len();
     let mut cols: ShortHitColumns = (
         Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n),
-        Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n),
+        Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n),
     );
-    for (num, r) in hits {
-        // A hit record fills every field; only miss records leave them None.
+    for (num, r, positions) in hits {
         cols.0.push(num);
         cols.1.push(r.query_seq);
         cols.2.push(r.matched.expect("hit has a match"));
@@ -1214,6 +1270,7 @@ pub(crate) fn run_short_target_match(
         cols.4.push(r.mismatches.expect("hit has an edit count"));
         cols.5.push(r.idx_start.expect("hit has a start"));
         cols.6.push(r.idx_end.expect("hit has an end"));
+        cols.7.push(positions);
     }
     cols
 }
