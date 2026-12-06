@@ -487,6 +487,24 @@ def test_a_hit_folded_into_a_forward_row_is_not_warned_about(tmp_path, capsys, c
   assert 'share fewer than' not in capsys.readouterr().out
 
 
+@pytest.mark.parametrize('kwargs, entry, query', [
+  ({'max_indels': 2}, 'ACDEFGéHIKLMN', 'ACDEFGHIKLMNPQ'),
+  ({'max_mismatches': 2}, 'ACDEFé', 'ACDEFGHIKLM'),
+])
+def test_counts_measure_a_non_ascii_entry_in_characters_as_the_search_does(tmp_path, capsys, kwargs, entry, query):
+  # Entries are picked, and queries filtered, by the entries' byte lengths (this one is a byte
+  # longer than it has residues; a separate ticket): a longer query and a 5-residue entry make
+  # sure both are searched. The hit itself must be measured in characters either way.
+  queries, entries = [query, 'M' * 18], {'E': entry, 'F': 'YYYYY'}
+  rows = search(tmp_path, entries, query=queries, **kwargs)
+  search_out = capsys.readouterr().out
+  counts = search(tmp_path, entries, query=queries, counts_only=True, **kwargs)
+  counts_out = capsys.readouterr().out
+  assert counts['Reverse'].to_list()[0] == rows.filter(pl.col('Direction') == 'reverse').height == 1
+  warning = [line for line in search_out.splitlines() if 'share fewer than' in line]
+  assert warning == [line for line in counts_out.splitlines() if 'share fewer than' in line]
+
+
 def test_edits_count_against_the_residues_shared(tmp_path, capsys):
   # Six residues with two mismatches leave four in common: flagged. Exact, the same entry is not.
   entry = QUERY[3:9]

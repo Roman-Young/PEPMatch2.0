@@ -1077,8 +1077,10 @@ fn protein_len(index: &PepIndex, prot_num: usize) -> usize {
 /// their query (entry length minus edits) and those entries' lengths. A hit is tallied when its
 /// entry is shorter than the query and it does not span the whole query (that one is the
 /// forward search's alignment of the query on the whole entry). The same per-entry search as
-/// run_short_target_match, but no hit is kept: memory is O(queries * (edits + 1)) per worker,
-/// independent of the number of hits.
+/// run_short_target_match, but no hit is kept: the workers add into one shared table of
+/// queries * (edits + 1) counters, so memory is independent of both the number of hits and the
+/// number of threads. Lengths are counted in characters, as Python counts them (an entry may
+/// hold a non-ASCII residue; queries never do, they are set aside before indexing).
 pub(crate) type ShortCountColumns = (Vec<u32>, Vec<i64>, Vec<u64>, u64, Vec<usize>);
 
 pub(crate) fn run_short_target_counts(
@@ -1090,60 +1092,55 @@ pub(crate) fn run_short_target_counts(
     indels: bool,
     chance_residues: usize,
 ) -> ShortCountColumns {
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicU64, Ordering};
     let proteome = PepIndex::open(proteome_path);
     let queries = PepIndex::open(queries_path);
     let q_len: Vec<usize> = (1..=queries.num_proteins).map(|n| protein_len(&queries, n)).collect();
     let width = edits + 1;
+    let tally: Vec<AtomicU64> = (0..q_len.len() * width).map(|_| AtomicU64::new(0)).collect();
+    let chance = AtomicU64::new(0);
     let ranges = short_protein_ranges(&proteome, min_len, max_len);
-    // A few chunks per worker, each with its own dense tally, so the number of tallies stays
-    // bounded however many entries there are.
-    let chunk = ranges.len().div_ceil(4 * rayon::current_num_threads()).max(1);
-    let empty = || (vec![0u64; q_len.len() * width], 0u64, std::collections::BTreeSet::new());
-    let (tally, chance, chance_lens) = ranges
-        .par_chunks(chunk)
-        .map(|part| {
-            let mut acc = empty();
-            for &(_, base, end) in part {
-                let entry = String::from_utf8_lossy(&proteome.mmap[proteome.seq_offset + base..proteome.seq_offset + end]);
-                let records = if indels {
-                    indel_search_peptide("", &entry, edits, &queries, false)
-                } else {
-                    search_peptide("", &entry, queries.k, edits, &queries)
+    let chance_lens: BTreeSet<usize> = ranges
+        .par_iter()
+        .fold(BTreeSet::new, |mut lens, &(_, base, end)| {
+            let entry = String::from_utf8_lossy(&proteome.mmap[proteome.seq_offset + base..proteome.seq_offset + end]);
+            let entry_len = entry.chars().count();
+            let records = if indels {
+                indel_search_peptide("", &entry, edits, &queries, false)
+            } else {
+                search_peptide("", &entry, queries.k, edits, &queries)
+            };
+            for r in records {
+                let (Some(q), Some(n), Some(start), Some(stop)) = (r.protein_num, r.mismatches, r.idx_start, r.idx_end) else {
+                    continue;   // a miss record
                 };
-                for r in records {
-                    let (Some(q), Some(n), Some(start), Some(stop)) = (r.protein_num, r.mismatches, r.idx_start, r.idx_end) else {
-                        continue;   // a miss record
-                    };
-                    let len = q_len[q as usize - 1];
-                    if entry.len() >= len || (start == 1 && stop as usize == len) {
-                        continue;
-                    }
-                    acc.0[(q as usize - 1) * width + n as usize] += 1;
-                    if entry.len() < chance_residues + n as usize {
-                        acc.1 += 1;
-                        acc.2.insert(entry.len());
-                    }
+                let len = q_len[q as usize - 1];
+                if entry_len >= len || (start == 1 && stop as usize == len) {
+                    continue;
+                }
+                tally[(q as usize - 1) * width + n as usize].fetch_add(1, Ordering::Relaxed);
+                if entry_len < chance_residues + n as usize {
+                    chance.fetch_add(1, Ordering::Relaxed);
+                    lens.insert(entry_len);
                 }
             }
-            acc
+            lens
         })
-        .reduce(empty, |mut a, b| {
-            for (x, y) in a.0.iter_mut().zip(b.0) {
-                *x += y;
-            }
-            a.1 += b.1;
-            a.2.extend(b.2);
+        .reduce(BTreeSet::new, |mut a, b| {
+            a.extend(b);
             a
         });
     let (mut qs, mut ns, mut counts) = (Vec::new(), Vec::new(), Vec::new());
-    for (cell, &c) in tally.iter().enumerate() {
+    for (cell, c) in tally.iter().enumerate() {
+        let c = c.load(Ordering::Relaxed);
         if c > 0 {
             qs.push((cell / width + 1) as u32);
             ns.push((cell % width) as i64);
             counts.push(c);
         }
     }
-    (qs, ns, counts, chance, chance_lens.into_iter().collect())
+    (qs, ns, counts, chance.load(Ordering::Relaxed), chance_lens.into_iter().collect())
 }
 
 /// Every protein with `min_len <= length < max_len`, as (protein numbers, sequences).
