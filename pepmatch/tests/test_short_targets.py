@@ -306,6 +306,23 @@ def test_only_queries_longer_than_an_entry_are_indexed(monkeypatch, tmp_path):
   assert df['Matched Sequence'].to_list() == [None, QUERY[3:12], None, None]
 
 
+def test_identical_neighbouring_queries_share_one_place_for_their_rows(tmp_path):
+  # A FASTA can hold the same record twice in a row. Its two copies are one run: their
+  # forward rows, then their reverse rows, and the next query's reverse row and a set-aside
+  # query's miss row still follow in query order.
+  q2 = 'GLSDGEWQQVLNVWGKVEAD'
+  queries = tmp_path / 'q.fasta'
+  queries.write_text(f'>q1\n{QUERY}\n>q1\n{QUERY}\n>q2\n{q2}\n>q3\nA\n>q1\n{QUERY}\n')
+  df = search(tmp_path, {'L': 'WW' + QUERY + 'WW', 'S': QUERY[2:11], 'T': q2[2:11]}, query=str(queries))
+  assert df.select('Query ID', 'Matched Sequence', 'Direction').rows() == [
+    ('q1', QUERY, 'forward'), ('q1', QUERY, 'forward'),
+    ('q1', QUERY[2:11], 'reverse'), ('q1', QUERY[2:11], 'reverse'),
+    ('q2', q2[2:11], 'reverse'),
+    ('q3', None, None),
+    ('q1', QUERY, 'forward'), ('q1', QUERY[2:11], 'reverse'),
+  ]
+
+
 @pytest.mark.parametrize('kwargs', [{'max_mismatches': 2}, {'max_indels': 2}])
 def test_entries_below_the_seed_guarantee_are_searched_with_a_warning(tmp_path, capsys, kwargs):
   # With two edits, 2-mer seeds guarantee recall only from 2 * (2 + 1) = 6 residues. As for

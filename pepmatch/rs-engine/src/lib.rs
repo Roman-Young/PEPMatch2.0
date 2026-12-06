@@ -49,8 +49,8 @@ fn rs_discontinuous_fewest(pepidx_path: &str, epitopes: Vec<Vec<(char, usize)>>,
 #[pyfunction]
 fn rs_discontinuous_rows(
     pepidx_path: &str, epitopes: Vec<(String, Vec<(char, usize)>)>, winners: Vec<u32>, proteins: Vec<u32>,
-) -> matching::Columns {
-    matching::run_discontinuous_rows(pepidx_path, epitopes, winners, proteins)
+) -> PyResult<matching::Columns> {
+    matching::run_discontinuous_rows(pepidx_path, epitopes, winners, proteins).map_err(value_error)
 }
 
 /// Metadata for `protein_nums` (1-based FASTA ordinals in this index), or for every protein

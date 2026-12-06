@@ -157,3 +157,27 @@ def test_the_engine_returns_only_each_epitopes_fewest_mismatch_proteins(fasta, t
   ep, prot, mm = rs_discontinuous_fewest(pre.index_path(2), [[('M', 5), ('K', 6), ('T', 7)], [('W', 99)],
                                                              [('W', 5), ('W', 6), ('A', 7)]], 3)
   assert list(zip(ep, prot, mm)) == [(0, 1, 0), (0, 3, 0), (2, 2, 2)]
+
+
+def test_every_epitope_missing_keeps_the_text_columns_typed(fasta, tmp_path):
+  # With no winner the engine's rows hold no matched sequence at all; the frame must still
+  # type it (and every other text column) as text, as when something matched.
+  df = best(fasta, tmp_path, ['W5, W6', 'K500'], max_mismatches=0)
+  assert df['Mutation Type'].to_list() == ['no match', 'no match']
+  hit = best(fasta, tmp_path, ['M5, K6, T7'])
+  assert df.schema == hit.schema
+
+
+def test_the_row_builder_refuses_picks_the_search_cannot_make(fasta, tmp_path):
+  # run_discontinuous_rows builds the rows from the picks it is handed; a bad pick raises a
+  # ValueError instead of panicking or being dropped.
+  from pepmatch import Preprocessor
+  from pepmatch._rs import rs_discontinuous_rows
+  pre = Preprocessor(str(fasta), preprocessed_files_path=str(tmp_path))
+  pre.preprocess(2)
+  epitopes = [('e1', [('M', 5), ('K', 6), ('T', 7)]), ('e2', [('W', 99)])]
+  rows = rs_discontinuous_rows(pre.index_path(2), epitopes, [0], [3])
+  assert rows[0] == ['e1', 'e2'] and rows[2] == ['M5, K6, T7', None]
+  for winners, proteins in ([2], [1]), ([0], []), ([0, 0], [1, 3]), ([0], [0]), ([0], [4]), ([1], [1]):
+    with pytest.raises(ValueError):
+      rs_discontinuous_rows(pre.index_path(2), epitopes, winners, proteins)

@@ -880,7 +880,7 @@ class Matcher:
     # (those span the whole query; see _reverse_counts).
     reported = shorter & ~((pl.col('qs') == 1) & (pl.col('qe') == q_len))
     chance = hits.filter(reported & (pl.col('t_seq').str.len_chars() - pl.col('n') < SHORT_TARGET_CHANCE_RESIDUES))
-    self._chance_warning(chance.height, set(chance['t_seq'].str.len_chars().to_list()))
+    self._chance_warning(chance.height, set(chance['t_seq'].str.len_chars().unique().to_list()))
     hits = hits.filter(shorter)
     if not hits.height:
       return None

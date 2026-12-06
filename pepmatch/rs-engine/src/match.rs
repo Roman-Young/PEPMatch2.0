@@ -461,6 +461,7 @@ fn indel_positions_at<T: Copy + Ord>(query: &[T], matched: &[T], offset: usize, 
 /// differ, e.g. `[7, 9]`. Indels are labelled on the window, so an ambiguous repeat range stays
 /// inside it, then shifted to count from the query's first residue. Residues compare as
 /// characters, as in the Python this replaces (bytes when both are ASCII, which is the same).
+/// `start` is 1-based, so at least 1 for any hit; 0 is read as 1 rather than wrapping.
 pub(crate) fn reverse_positions(window: &str, entry: &str, start: usize, indels: bool) -> String {
     if !indels {
         let v: Vec<String> = window
@@ -473,10 +474,10 @@ pub(crate) fn reverse_positions(window: &str, entry: &str, start: usize, indels:
         return format!("[{}]", v.join(", "));
     }
     if window.is_ascii() && entry.is_ascii() {
-        indel_positions_at(window.as_bytes(), entry.as_bytes(), start - 1, |r| String::from_utf8_lossy(r).into_owned())
+        indel_positions_at(window.as_bytes(), entry.as_bytes(), start.saturating_sub(1), |r| String::from_utf8_lossy(r).into_owned())
     } else {
         let (window, entry): (Vec<char>, Vec<char>) = (window.chars().collect(), entry.chars().collect());
-        indel_positions_at(&window, &entry, start - 1, |r| r.iter().collect())
+        indel_positions_at(&window, &entry, start.saturating_sub(1), |r| r.iter().collect())
     }
 }
 
@@ -675,15 +676,28 @@ pub(crate) fn run_discontinuous_fewest(
 /// Best match's second step: one row per epitope, in order. Epitope `winners[i]` (0-based) gets
 /// its row in protein `proteins[i]`; an epitope with no winner gets a miss row, the epitope text
 /// as its Query Sequence. The whole result is built here, so no per-epitope work is left to
-/// Python.
+/// Python. Inputs that cannot come from run_discontinuous_fewest -- mismatched lengths, an
+/// epitope out of range or picked twice, a protein not in the index or not holding the epitope
+/// -- are refused rather than trusted.
 pub(crate) fn run_discontinuous_rows(
     pepidx_path: &str, epitopes: Vec<(String, Vec<(char, usize)>)>, winners: Vec<u32>, proteins: Vec<u32>,
-) -> Columns {
+) -> Result<Columns, String> {
+    if winners.len() != proteins.len() {
+        return Err(format!("{} winners but {} proteins", winners.len(), proteins.len()));
+    }
     let index = PepIndex::open(pepidx_path);
     let seq = &index.mmap[index.seq_offset..index.seq_offset + index.seq_len];
-    let mut picked: Vec<Option<u32>> = vec![None; epitopes.len()];
+    let n = epitopes.len();
+    let mut picked: Vec<Option<u32>> = vec![None; n];
     for (&epitope, &pn) in winners.iter().zip(&proteins) {
-        picked[epitope as usize] = Some(pn);
+        let slot = picked.get_mut(epitope as usize).ok_or_else(|| format!("epitope {epitope} is out of range (0..{n})"))?;
+        if slot.is_some() {
+            return Err(format!("epitope {epitope} is picked twice"));
+        }
+        if pn == 0 || pn as usize > index.num_proteins {
+            return Err(format!("protein number {pn} is not in this index (1..={})", index.num_proteins));
+        }
+        *slot = Some(pn);
     }
     let records = epitopes
         .iter()
@@ -691,15 +705,14 @@ pub(crate) fn run_discontinuous_rows(
         .map(|((query_id, residues), pn)| match pn {
             Some(pn) => {
                 let (base, len) = protein_span(&index, pn as usize);
-                // Never None: each pick is a protein run_discontinuous_fewest found holding the epitope.
-                let mismatches =
-                    epitope_mismatches(seq, base, len, residues, usize::MAX).expect("a picked protein holds the epitope");
-                epitope_record(query_id, &epitope_text(residues), residues, seq, base, pn as usize, mismatches)
+                let mismatches = epitope_mismatches(seq, base, len, residues, usize::MAX)
+                    .ok_or_else(|| format!("protein {pn} does not reach every position of epitope {query_id}"))?;
+                Ok(epitope_record(query_id, &epitope_text(residues), residues, seq, base, pn as usize, mismatches))
             }
-            None => miss_record(query_id, &epitope_text(residues)),
+            None => Ok(miss_record(query_id, &epitope_text(residues))),
         })
-        .collect();
-    unzip_records(records)
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(unzip_records(records))
 }
 
 /// One row per protein in `wanted` (ascending, duplicates collapsed), or per protein in the
