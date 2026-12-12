@@ -208,6 +208,9 @@ def compare_worker(args):
   def search():
     matcher = Matcher(query=args.query, proteome_file=args.proteome, preprocessed_files_path=args.index_dir,
                       output_format='dataframe', **MODES[args.mode])
+    if args.no_reverse:   # the branch's forward search alone (fwd-only-ab.py): no reverse engine call, no merge
+      matcher.reverses = False
+      matcher._run_reverse_search = lambda *a, **k: None
     spent['reverse'] = 0.0
     with contextlib.redirect_stdout(io.StringIO()):
       start = time.perf_counter()
@@ -990,6 +993,7 @@ def main():
   parser.add_argument('--mode', choices=list(MODES))
   parser.add_argument('--index-dir')
   parser.add_argument('--dump')
+  parser.add_argument('--no-reverse', action='store_true', help='worker: skip the reverse (Short Targets) search')
   parser.add_argument('--oracle-plan')
   parser.add_argument('--workdir')
   parser.add_argument('--outdir')
