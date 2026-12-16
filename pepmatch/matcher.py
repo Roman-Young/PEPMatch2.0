@@ -4,6 +4,7 @@ import os
 import re
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 import polars as pl
 from pathlib import Path
 from Bio import SeqIO
@@ -27,6 +28,12 @@ MIN_TARGET_LEN = 5
 # A short-target hit sharing fewer residues than this with the query is flagged as a likely
 # chance match: on the human proteome every such hit came from a 2-7 residue entry.
 SHORT_TARGET_CHANCE_RESIDUES = 5
+# The reverse search builds one queries index per k group. Up to this many k-mer occurrences
+# over all of a search's groups (about 0.5 GB of sort buffers at 24 bytes each), the groups'
+# indexes are built at the same time, one thread each: a build sorts on every core but does the
+# rest on one, so four in a row leave most cores idle. Past it they are built one after another,
+# so a huge query set never holds several large indexes at once.
+CONCURRENT_QUERY_INDEX_MAX_OCCURRENCES = 20_000_000
 
 def _after_index_end(columns, names):
   """`columns` with `names` placed right after Index end."""
@@ -874,11 +881,25 @@ class Matcher:
           f"({MIN_TARGET_LEN}+ aa, shorter than the longest query) inside the queries "
           f"(k={','.join(str(k) for k, _, _ in groups)}, {'max_indels' if is_indels else 'max_mismatches'}={edits})...")
     results = []
+    searched_lengths = queries['length'].gather(searched)
+    occurrences = sum(int((searched_lengths - k + 1).clip(lower_bound=0).sum()) for k, _, _ in groups)
     with tempfile.TemporaryDirectory() as spill:
-      for k, lo, hi in groups:
-        queries_index = rs_queries_index(sequences, k, os.path.join(spill, f'queries_{k}mers.pepidx'))
-        results.append(run(pepidx_path, queries_index, lo, hi))
-        del queries_index   # a spilled index maps its file: let it go before the folder does
+      def build(k):
+        return rs_queries_index(sequences, k, os.path.join(spill, f'queries_{k}mers.pepidx'))
+
+      if len(groups) > 1 and occurrences <= CONCURRENT_QUERY_INDEX_MAX_OCCURRENCES:
+        # Every group's index at once (rs_queries_index releases the GIL), then the searches in
+        # group order, as below: the same indexes and the same rows, sooner.
+        with ThreadPoolExecutor(len(groups)) as pool:
+          indexes = list(pool.map(build, [k for k, _, _ in groups]))
+        for (k, lo, hi), queries_index in zip(groups, indexes):
+          results.append(run(pepidx_path, queries_index, lo, hi))
+        del indexes, queries_index   # a spilled index maps its file: let it go before the folder does
+      else:
+        for k, lo, hi in groups:
+          queries_index = build(k)
+          results.append(run(pepidx_path, queries_index, lo, hi))
+          del queries_index   # a spilled index maps its file: let it go before the folder does
     return searched, results
 
   def _chance_warning(self, n, lengths):
