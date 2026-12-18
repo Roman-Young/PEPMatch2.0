@@ -28,10 +28,14 @@ oracles: the branch alone, against brute-force definitions (pepmatch/tests' orac
   reverse   synthetic entries and queries with planted hits, in all five search modes:
             every row reported (forward and reverse) is a valid alignment with the right edit
             count, and every row the seed guarantee covers is found (entries from 5 residues).
+  reverse-human   the human proteome's entries of 5-49 standard residues found inside the
+            human paper sets' and two mixed sets' queries (the smallest and mixed-10000),
+            exact and with 1 mismatch, against a brute-force scan: nothing invalid, nothing
+            missed.
   best      a small proteome cut from human: each query's reported edit count equals the
             brute-force minimum over mismatches and indels within the ceilings wherever the
             search guarantees recall, is never below it anywhere, and the reported match is
-            real. Run with ceilings -m 3 -i 2 and with none.
+            real. Run with the ceilings -m 3 -i 2, -m 2 -i 1, -m 0, -i 0 and none.
   counts    Forward and Reverse equal the rows the matching search returns, per query, level
             and direction; a query with no hit has one row with Count 0.
   stable    the branch's whole output, row order included, is the same on 1 thread and on all.

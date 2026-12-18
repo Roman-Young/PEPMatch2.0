@@ -1,7 +1,8 @@
 """Forward-only A/B: is the branch's forward search slower than master's, or is the slowdown
 only the cost of the new reverse (Short Targets) search?
 
-Three builds of the same search, on the same queries, node, thread count and index files:
+Three arms (two builds, the branch run twice), plus an optional fourth, all on the same queries,
+node, thread count and index files:
 
   master        master's search (no reverse search exists)
   branch-fwd    the branch with the reverse search switched off (phase2-check.py --no-reverse):
