@@ -543,3 +543,31 @@ def test_edits_count_against_the_residues_shared(tmp_path, capsys):
   assert 'entry lengths: [6]' in capsys.readouterr().out
   search(tmp_path, {'E6': entry})
   assert 'share fewer than' not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('kwargs', [{'max_mismatches': 1}, {'max_indels': 1}, {'max_mismatches': 1, 'counts_only': True}])
+def test_queries_indexes_built_at_once_or_in_turn_give_the_same_rows(monkeypatch, tmp_path, kwargs):
+  # With 1 edit the entries below fall in four k groups (5 aa: k=2, 6-7: k=3, 8-9: k=4, 10+: k=5).
+  # A small query set builds the groups' queries indexes at the same time, on pool threads; past
+  # CONCURRENT_QUERY_INDEX_MAX_OCCURRENCES they are built one after another, on the calling
+  # thread. Both must give the same rows.
+  import threading
+  from pepmatch import matcher
+  built_on = []
+  real = matcher.rs_queries_index
+  def spy(sequences, k, spill_path=None):
+    built_on.append((k, threading.current_thread() is threading.main_thread()))
+    return real(sequences, k, spill_path)
+  monkeypatch.setattr(matcher, 'rs_queries_index', spy)
+  entries = {'A': QUERY[2:7], 'B': QUERY[3:9], 'C': QUERY[1:9], 'E': QUERY[4:14], 'L': 'WW' + QUERY + 'WW'}
+  queries = [QUERY, QUERY[1:15], 'GG' + QUERY, 'GGGGGGGGGGGG']
+
+  at_once = search(tmp_path, entries, query=queries, **kwargs)
+  assert sorted(built_on) == [(2, False), (3, False), (4, False), (5, False)]
+  built_on.clear()
+  monkeypatch.setattr(matcher, 'CONCURRENT_QUERY_INDEX_MAX_OCCURRENCES', 0)
+  in_turn = search(tmp_path, entries, query=queries, **kwargs)
+  assert built_on == [(2, True), (3, True), (4, True), (5, True)]
+  reverse = at_once['Reverse'].sum() if 'Reverse' in at_once.columns else (at_once['Direction'] == 'reverse').sum()
+  assert reverse > 0
+  plt.assert_frame_equal(at_once, in_turn)
