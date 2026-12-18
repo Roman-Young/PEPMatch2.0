@@ -1,6 +1,7 @@
 //! Query side: reads a `.pepidx` and reports where peptides occur. The index is mmapped and
 //! never copied, so searching is slicing into that mapping. Search modes: exact, mismatch
-//! (Hamming), indel, discontinuous, plus a counts-only variant of the mismatch path.
+//! (Hamming), indel, discontinuous, counts-only variants of the mismatch and indel paths, and
+//! the reverse (short-target) search of proteome entries against an index of the queries.
 
 use memmap2::Mmap;
 use rayon::prelude::*;
@@ -784,7 +785,7 @@ fn metadata_columns(index: &PepIndex, wanted: Option<Vec<u32>>) -> Result<MetaCo
 /// Seeds for indel and mismatch search: n+1 disjoint query tiles. n edits damage at most n of
 /// them, so at least one survives in any match within budget and anchors it. A query searched
 /// at the k its length allows has exactly n+1 tiles, and all are used. A longer one (k capped
-/// at 16, or the k = 2 floor) has more, and the n+1 with the fewest proteome occurrences are
+/// at 5, the largest index k, or the k = 2 floor) has more, and the n+1 with the fewest proteome occurrences are
 /// used: any n+1 keep the guarantee, and the rarest anchor the fewest candidates. A query too
 /// short for n+1 tiles falls back to covering every residue. Seeds come in query order.
 fn pigeonhole_seeds<'a>(
@@ -1279,7 +1280,7 @@ pub(crate) fn run_short_target_match(
     let hits: Vec<(u32, HitRecord, String)> = ranges
         .par_iter()
         .flat_map_iter(|&(num, base, end)| {
-            // Same conversion the entries took through rs_short_proteins before this function.
+            // Lossy, as rs_short_proteins converts the entries it returns.
             let entry = String::from_utf8_lossy(&proteome.mmap[proteome.seq_offset + base..proteome.seq_offset + end]);
             let records = if indels {
                 indel_search_peptide("", &entry, edits, queries, false)
