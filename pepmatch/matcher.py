@@ -393,7 +393,7 @@ class Matcher:
     self.sequence_version = sequence_version
     self.counts_only = counts_only
     # Exact, mismatch and indel searches and counts also look for proteome entries shorter
-    # than a query inside it (_reverse_hits); best match does not yet.
+    # than a query inside it (_run_reverse_search); best match does not yet.
     self.reverses = not best_match
     self._ready_indexes = {}
     self._build_seconds = 0.0
