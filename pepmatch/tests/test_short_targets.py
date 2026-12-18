@@ -571,3 +571,27 @@ def test_queries_indexes_built_at_once_or_in_turn_give_the_same_rows(monkeypatch
   reverse = at_once['Reverse'].sum() if 'Reverse' in at_once.columns else (at_once['Direction'] == 'reverse').sum()
   assert reverse > 0
   plt.assert_frame_equal(at_once, in_turn)
+
+
+@pytest.mark.parametrize('concurrent', [True, False])
+def test_spilled_queries_indexes_give_the_same_rows_and_leave_no_files(monkeypatch, tmp_path, concurrent):
+  # A queries index past the sorting build's size is written to a temporary folder and mapped
+  # from there (forced here with sort_limit=0). The rows must not change, and the folder must
+  # be gone once the search returns.
+  import os
+  from pepmatch import matcher
+  entries = {'A': QUERY[2:7], 'B': QUERY[3:9], 'C': QUERY[1:9], 'E': QUERY[4:14]}
+  queries = [QUERY, QUERY[1:15], 'GG' + QUERY]
+  in_memory = search(tmp_path, entries, query=queries, max_mismatches=1)
+  spilled = []
+  real = matcher.rs_queries_index
+  def spill(sequences, k, spill_path=None):
+    index = real(sequences, k, spill_path, sort_limit=0)
+    spilled.append((spill_path, os.path.isfile(spill_path)))
+    return index
+  monkeypatch.setattr(matcher, 'rs_queries_index', spill)
+  if not concurrent:
+    monkeypatch.setattr(matcher, 'CONCURRENT_QUERY_INDEX_MAX_OCCURRENCES', 0)
+  plt.assert_frame_equal(search(tmp_path, entries, query=queries, max_mismatches=1), in_memory)
+  assert len(spilled) == 4 and all(written for _, written in spilled)
+  assert not any(os.path.exists(os.path.dirname(path)) for path, _ in spilled)
