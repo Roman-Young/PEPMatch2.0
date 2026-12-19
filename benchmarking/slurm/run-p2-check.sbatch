@@ -43,7 +43,7 @@ python3 "$RUN_DIR/harness/benchmarking/scripts/phase2-check.py" \
 echo "check exit code: $rc  (0 = every check passed)"
 
 echo
-echo "=== paste these back to Kairo ==="
+echo "=== results summary (paste back) ==="
 for f in run-info.txt phase2-summary.tsv phase2-oracles.tsv; do
   [[ -f "$RUN_DIR/$f" ]] && { echo "----- $f"; cat "$RUN_DIR/$f"; }
 done

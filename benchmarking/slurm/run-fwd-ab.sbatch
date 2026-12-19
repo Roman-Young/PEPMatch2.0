@@ -43,7 +43,7 @@ python3 "$RUN_DIR/harness/benchmarking/scripts/fwd-only-ab.py" \
 echo "A/B exit code: $rc  (0 = every config ran and the forward-only branch matched master's row counts)"
 
 echo
-echo "=== paste these back to Kairo ==="
+echo "=== results summary (paste back) ==="
 for f in run-info.txt fwd-only-ab.tsv; do
   [[ -f "$RUN_DIR/$f" ]] && { echo "----- $f"; cat "$RUN_DIR/$f"; }
 done

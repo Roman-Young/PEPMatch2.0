@@ -19,10 +19,9 @@ FASTA_EXTENSIONS = {
 }
 
 # Shortest proteome entry the short-target (reverse) search looks for inside the queries:
-# entries of 4 residues or fewer are skipped. This floor of 5 is Roman's call for the automatic
-# reverse search (2026-12-05), PENDING DAN'S CONFIRMATION, and users must be told about it in the
-# release notes. Entries from 5 up to 2 * (edits + 1) - 1 residues are searched with a recall
-# warning, as a short forward query is.
+# entries of 4 residues or fewer are skipped, because a string that short occurs by chance in
+# almost any query (the human proteome has entries of 2 and 4 residues). Entries from 5 up to
+# 2 * (edits + 1) - 1 residues are searched with a recall warning, as a short forward query is.
 MIN_TARGET_LEN = 5
 # A short-target hit sharing fewer residues than this with the query is flagged as a likely
 # chance match: on the human proteome every such hit came from a 2-7 residue entry.
