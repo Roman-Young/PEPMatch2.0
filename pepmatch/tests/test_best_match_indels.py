@@ -5,7 +5,8 @@ import polars as pl
 import pytest
 
 from pepmatch import Matcher
-from pepmatch.matcher import best_match_budgets, best_match_rounds, check_search_options, index_ks, _indel_placements
+from indel_reference import _indel_placements
+from pepmatch.matcher import best_match_budgets, best_match_rounds, check_search_options, index_ks
 
 # Best match counts an indel the same as a mismatch and reports the fewest edits of either
 # kind: exact, then 1 edit (a mismatch search and an indel search), then 2 edits (both), then

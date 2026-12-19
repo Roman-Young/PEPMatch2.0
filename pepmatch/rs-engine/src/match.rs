@@ -339,7 +339,7 @@ fn mutated_positions(peptide: &str, matched: &str) -> String {
 
 /// Every valid placement of the edits that turn `query` into `matched` (deletions when
 /// `matched` is shorter, insertions when it is longer), each a list of (1-based query
-/// position, residue) per edit, in lexicographic order. A port of matcher._indel_placements,
+/// position, residue) per edit, in lexicographic order. A port of tests/indel_reference._indel_placements,
 /// which stays in Python as the reference the tests hold this to: query-terminal deletions
 /// and boundary insertions are barred, and an inserted residue's position counts the query
 /// residues before it. See there for how the agreement runs replace trying every combination.
@@ -390,7 +390,7 @@ fn indel_placements<T: Copy + PartialEq>(query: &[T], matched: &[T]) -> Vec<Vec<
     }
 }
 
-/// The recursion of matcher._indel_placements: edit `t` goes at some c from `start`, never an
+/// The recursion of tests/indel_reference._indel_placements: edit `t` goes at some c from `start`, never an
 /// end residue (the terminal rule), while stretch t still agrees; the last stretch must reach
 /// the end. Each edit lands at least one past the last, so `start - t` never underflows.
 fn place_edits(
@@ -414,7 +414,7 @@ fn place_edits(
 }
 
 /// Entries of the Indel Positions column as (kind, residues, low, high), a port of
-/// matcher._indel_edits: one edit is one position range; two edits at one site are one chunk,
+/// tests/indel_reference._indel_edits: one edit is one position range; two edits at one site are one chunk,
 /// ranged across the starts that remove the same residues; two apart each get their own range.
 /// The search allows at most two indels. Generic over the residue type: bytes for the forward
 /// search, characters where reverse_positions needs them.
@@ -458,7 +458,7 @@ fn indel_edits<T: Copy + Ord>(query: &[T], matched: &[T]) -> Vec<(u8, Vec<T>, us
 }
 
 /// The Indel Positions text for a hit, e.g. `d: A[6]`, `d: AA[2,4]`, `d: C[3], d: E[5]`, or `[]`
-/// for an exact match; a port of matcher.format_indel_positions (without its offset). More than
+/// for an exact match; a port of tests/indel_reference.format_indel_positions (without its offset). More than
 /// two edits is `[]`: the search never allows it, the format only describes one or two, and
 /// listing the placements grows as C(L, n).
 pub(crate) fn indel_positions(query: &[u8], matched: &[u8]) -> String {

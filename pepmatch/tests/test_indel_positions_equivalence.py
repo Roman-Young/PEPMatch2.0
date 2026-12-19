@@ -3,8 +3,9 @@ import random
 
 import pytest
 
-from pepmatch import Matcher, matcher
-from pepmatch.matcher import _indel_placements, format_indel_positions
+import indel_reference
+from indel_reference import _indel_placements, format_indel_positions
+from pepmatch import Matcher
 
 AMINO_ACIDS = 'ACDEFGHIKLMNPQRSTVWY'
 
@@ -55,7 +56,7 @@ def _assert_same(query, matched, monkeypatch):
   assert _indel_placements(query, matched) == _reference_placements(query, matched), \
     (query, matched)
   fast = format_indel_positions(query, matched)
-  monkeypatch.setattr(matcher, '_indel_placements', _reference_placements)
+  monkeypatch.setattr(indel_reference, '_indel_placements', _reference_placements)
   slow = format_indel_positions(query, matched)
   monkeypatch.undo()
   assert fast == slow, (query, matched)

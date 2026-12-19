@@ -5,7 +5,7 @@ from pathlib import Path
 from pepmatch.preprocessor import record_source
 from pepmatch._rs import rs_indel_match, rs_preprocess
 from pepmatch import Matcher, Preprocessor
-from pepmatch.matcher import format_indel_positions
+from indel_reference import format_indel_positions
 
 @pytest.fixture
 def proteome_path() -> Path:

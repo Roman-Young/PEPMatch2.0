@@ -9,7 +9,7 @@ import random
 import pytest
 from pepmatch._rs import (rs_preprocess, rs_short_proteins, rs_short_lengths, rs_short_target_match,
                           rs_short_target_counts, rs_match, rs_indel_match, rs_queries_index)
-from pepmatch.matcher import format_indel_positions
+from indel_reference import format_indel_positions
 
 AMINO_ACIDS = 'ACDEFGHIKLMNPQRSTVWY'
 REPEATS = ['AAAAAA', 'EKEKEK', 'QQQQ', 'LSLSLS', 'GGGGG']
