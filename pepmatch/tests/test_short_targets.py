@@ -142,7 +142,7 @@ def test_exact_entry_inside_query(tmp_path, target, q_start, q_end):
 
 @pytest.mark.parametrize('target', [QUERY[3:7], QUERY[6:8], QUERY[6:7]])
 def test_entries_below_the_floor_are_not_searched_in_reverse(tmp_path, capsys, target):
-  # 4 residues or fewer: skipped (MIN_TARGET_LEN = 5, pending Dan's confirmation).
+  # 4 residues or fewer: skipped (MIN_TARGET_LEN = 5).
   df = search(tmp_path, {'T': target, 'L': 'GGGG' + QUERY + 'GGGG'})
   assert [h[0] for h in hits(df)] == ['L.1']
   assert_skipped(capsys.readouterr().out)
