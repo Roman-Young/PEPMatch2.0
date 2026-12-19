@@ -16,7 +16,7 @@
 * **Unified Index Format**: Single `.pepidx` binary format stores sequences, metadata, and k-mer index in one memory-mapped file. Preprocess once, search repeatedly.
 * **Versatile Searching**: Exact matches, mismatch (substitution) searches, indel (insertion/deletion) matching, best match mode, and discontinuous epitope support.
 * **Short Targets**: Exact, mismatch and indel searches automatically find proteome entries of 5 residues or more that are shorter than the query, such as the epitopes of an epitope database, inside it.
-* **Counts-Only Mode**: Get aggregate hit counts per peptide with `O(unique queries)` memory instead of `O(hits)` — built for massive query sets and dense reference matching.
+* **Counts-Only Mode**: Get aggregate hit counts per peptide with `O(queries)` memory instead of `O(hits)` — built for massive query sets and dense reference matching.
 * **Simple API**: Two classes — `Preprocessor` and `Matcher` — handle everything.
 * **Flexible I/O**: Accepts queries from FASTA files, text files, or Python lists. Outputs to CSV, TSV, XLSX, JSON, or Polars DataFrame.
 
@@ -166,7 +166,7 @@ df = Matcher(
 
 #### Counts-Only Mode
 
-For large query sets where you only need *how many* times each peptide matches — not the full per-hit table — set `counts_only=True`. PEPMatch tallies hits per `(peptide, mismatch or indel level)` directly, without reconstructing matched sequences, pulling metadata, or building per-hit rows. Memory scales with the number of *unique queries*, not the number of hits, so it stays bounded even when matching is extremely dense (e.g. searching a proteome against itself).
+For large query sets where you only need *how many* times each peptide matches — not the full per-hit table — set `counts_only=True`. PEPMatch tallies hits per `(peptide, mismatch or indel level)` directly, without reconstructing matched sequences, pulling metadata, or building per-hit rows. Memory scales with the number of *queries*, not the number of hits, so it stays bounded even when matching is extremely dense (e.g. searching a proteome against itself).
 ```python
 df = Matcher(
   query='peptides.fasta',
