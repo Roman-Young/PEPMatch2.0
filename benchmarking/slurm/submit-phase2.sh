@@ -10,9 +10,10 @@
 # ~/projects/pepmatch/results/phase2-<stamp>/, both outside the repo.
 #
 # Usage (from the repo root, on branch bench/phase2, after `git fetch origin`):
-#     SMOKE=1 bash benchmarking/slurm/submit-phase2.sh    # FIRST: minutes, tiny sizes
-#     bash benchmarking/slurm/submit-phase2.sh            # the real run
-# Env overrides: MASTER_COMMIT, BRANCH_COMMIT, HARNESS_REF (default origin/bench/phase2), EXTRA (more script flags, e.g.
+#     BRANCH_COMMIT=<sha> SMOKE=1 bash benchmarking/slurm/submit-phase2.sh    # FIRST: minutes, tiny sizes
+#     BRANCH_COMMIT=<sha> bash benchmarking/slurm/submit-phase2.sh            # the real run
+# BRANCH_COMMIT is required (no default, so a rerun never checks a stale commit).
+# Env overrides: MASTER_COMMIT, HARNESS_REF (default origin/bench/phase2), EXTRA (more script flags, e.g.
 #                EXTRA="--parts oracles" or EXTRA="--sets mixed --modes mm2").
 set -euo pipefail
 
@@ -21,7 +22,7 @@ BASE="$HOME/projects/pepmatch"
 LOGS="$BASE/slurm-logs"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 export MASTER_COMMIT="${MASTER_COMMIT:-a24ddd6}"
-export BRANCH_COMMIT="${BRANCH_COMMIT:-b7148d3}"
+: "${BRANCH_COMMIT:?set BRANCH_COMMIT to the integration commit to check}"; export BRANCH_COMMIT
 if [[ "${SMOKE:-0}" == "1" ]]; then
   export RUN_DIR="$BASE/results/phase2-smoke-$STAMP"
   export EXTRA="--smoke ${EXTRA:-}"
