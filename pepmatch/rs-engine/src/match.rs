@@ -147,7 +147,7 @@ impl PepIndex {
 
     /// Binary search on raw bytes, which works because preprocess wrote the k-mers sorted and
     /// all exactly k long.
-    fn lookup(&self, kmer: &[u8]) -> Option<Vec<u64>> {
+    fn lookup(&self, kmer: &[u8]) -> Option<&[u8]> {
         let mut lo = 0usize;
         let mut hi = self.num_kmers;
 
@@ -156,16 +156,7 @@ impl PepIndex {
             let mid_kmer = self.kmer_at(mid);
             match mid_kmer.cmp(kmer) {
                 std::cmp::Ordering::Equal => {
-                    let pos_bytes = self.positions_at(mid);
-                    let count = pos_bytes.len() / 8;
-                    let mut positions = Vec::with_capacity(count);
-                    for i in 0..count {
-                        let idx = u64::from_le_bytes(
-                            pos_bytes[i * 8..(i + 1) * 8].try_into().unwrap(),
-                        );
-                        positions.push(idx);
-                    }
-                    return Some(positions);
+                    return Some(self.positions_at(mid));
                 }
                 std::cmp::Ordering::Less => lo = mid + 1,
                 std::cmp::Ordering::Greater => hi = mid,
@@ -217,6 +208,12 @@ impl PepIndex {
     }
 }
 
+fn decoded_positions(bytes: &[u8]) -> impl Iterator<Item = u64> + '_ {
+    bytes.chunks_exact(8).map(|chunk| {
+        u64::from_le_bytes(chunk.try_into().unwrap())
+    })
+}
+
 /// The seed offsets of the full seeding: disjoint tiles when k divides the length, every
 /// offset otherwise.
 fn full_seed_offsets(len: usize, k: usize) -> impl Iterator<Item = usize> {
@@ -248,7 +245,7 @@ fn for_each_mismatch_hit<'a>(
     }
     if peptide_len == k {
         // k-mers never span two proteins, so each occurrence lies inside its protein.
-        for start in index.lookup(pep_bytes).unwrap_or_default() {
+        for start in index.lookup(pep_bytes).into_iter().flat_map(decoded_positions) {
             found(start, 0, pep_bytes);
         }
         return;
@@ -262,7 +259,7 @@ fn for_each_mismatch_hit<'a>(
 
     for idx in seeds {
         let Some(positions) = index.lookup(&pep_bytes[idx..idx + k]) else { continue };
-        for kmer_hit in positions {
+        for kmer_hit in decoded_positions(positions) {
             let position = (kmer_hit % PROTEIN_INDEX_MULTIPLIER) as usize;
             if position < idx {
                 continue;
@@ -973,7 +970,7 @@ where
 
     for (seed_bytes, q_seed_start) in &seeds {
         if let Some(hit_positions) = index.lookup(seed_bytes) {
-            for encoded_hit in hit_positions {
+            for encoded_hit in decoded_positions(hit_positions) {
                 let prot_num = (encoded_hit / PROTEIN_INDEX_MULTIPLIER) as usize;
                 if prot_num == 0 || prot_num > index.num_proteins {
                     continue;
