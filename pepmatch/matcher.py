@@ -887,7 +887,7 @@ class Matcher:
     """Add the reverse hits to the forward results without changing any forward row, and give
     every row its Direction and Query Span: forward hits (the whole query on an entry) read
     'forward' with no span, reverse hits 'reverse' with the span of the query the entry covers,
-    as 'start-end', 1-based. A reverse hit the forward search already reported -- an entry
+    as '[start, end]', 1-based. A reverse hit the forward search already reported -- an entry
     shorter than the query only by the indels it absorbs -- is kept once, as its forward row.
     A query's miss row goes once it has a reverse hit; miss rows have neither column."""
     forward = self._as_forward(forward, self.max_indels > 0)
