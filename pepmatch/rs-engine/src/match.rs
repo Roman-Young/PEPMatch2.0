@@ -165,22 +165,10 @@ impl PepIndex {
         None
     }
 
-    /// Position count for a k-mer without materializing the positions -- used by the
-    /// seed picker to compare tile selectivity cheaply. Same binary search as
-    /// lookup; reads only the u32 count. Absent k-mer -> 0 (a tile occurring nowhere is the
-    /// most selective seed possible: it anchors no candidates).
+    /// How often a k-mer occurs, which the seed picker compares tiles by. An absent one -> 0: a
+    /// tile occurring nowhere is the most selective seed possible, as it anchors no candidates.
     fn seed_count(&self, kmer: &[u8]) -> usize {
-        let mut lo = 0usize;
-        let mut hi = self.num_kmers;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            match self.kmer_at(mid).cmp(kmer) {
-                std::cmp::Ordering::Equal => return self.positions_at(mid).len() / 8,
-                std::cmp::Ordering::Less => lo = mid + 1,
-                std::cmp::Ordering::Greater => hi = mid,
-            }
-        }
-        0
+        self.lookup(kmer).map_or(0, |positions| positions.len() / 8)
     }
 
     fn read_metadata_str(&self, pos: usize) -> (&str, usize) {
@@ -490,7 +478,7 @@ fn indel_positions_at<T: Copy + Ord>(query: &[T], matched: &[T], offset: usize, 
 /// the query the entry aligned to, starting at 1-based `start`. Mismatches list the places that
 /// differ, e.g. `[7, 9]`. Indels are labelled on the window, so an ambiguous repeat range stays
 /// inside it, then shifted to count from the query's first residue. Residues compare as
-/// characters, as in the Python this replaces (bytes when both are ASCII, which is the same).
+/// characters (bytes when both are ASCII, which is the same).
 /// `start` is 1-based, so at least 1 for any hit; 0 is read as 1 rather than wrapping.
 pub(crate) fn reverse_positions(window: &str, entry: &str, start: usize, indels: bool) -> String {
     if !indels {
@@ -627,12 +615,6 @@ fn epitope_record(query_id: &str, query_str: &str, residues: &[(char, usize)], s
     }
 }
 
-fn protein_span(index: &PepIndex, pn: usize) -> (usize, usize) {
-    let base = index.protein_offset(pn) as usize;
-    let end = if pn < index.num_proteins { index.protein_offset(pn + 1) as usize } else { index.seq_len };
-    (base, end - base)
-}
-
 /// Discontinuous search: queries are (residue, 1-based position) constraints with no
 /// contiguous k-mer to look up, so this scans every protein, touching only the requested
 /// positions in each.
@@ -648,22 +630,13 @@ pub(crate) fn run_discontinuous(
         let query_str = epitope_text(residues);
         let before = records.len();
         for pn in 1..=index.num_proteins {
-            let (base, len) = protein_span(&index, pn);
-            if let Some(mismatches) = epitope_mismatches(seq, base, len, residues, max_mismatches) {
+            let (base, end) = index.protein_bounds(pn);
+            if let Some(mismatches) = epitope_mismatches(seq, base, end - base, residues, max_mismatches) {
                 records.push(epitope_record(query_id, &query_str, residues, seq, base, pn, mismatches));
             }
         }
         if records.len() == before {
-            records.push(HitRecord {
-                query_id: query_id.clone(),
-                query_seq: query_str,
-                matched: None,
-                protein_num: None,
-                mismatches: None,
-                mutated: String::from("[]"),
-                idx_start: None,
-                idx_end: None,
-            });
+            records.push(miss_record(query_id, &query_str));
         }
     }
     unzip_records(records)
@@ -686,8 +659,8 @@ pub(crate) fn run_discontinuous_fewest(
         let mut budget = max_mismatches;   // the fewest found so far
         let first = prot.len();
         for pn in 1..=index.num_proteins {
-            let (base, len) = protein_span(&index, pn);
-            if let Some(mismatches) = epitope_mismatches(seq, base, len, residues, budget) {
+            let (base, end) = index.protein_bounds(pn);
+            if let Some(mismatches) = epitope_mismatches(seq, base, end - base, residues, budget) {
                 if mismatches < budget || prot.len() == first {
                     budget = mismatches;
                     ep.truncate(first);
@@ -734,8 +707,8 @@ pub(crate) fn run_discontinuous_rows(
         .zip(picked)
         .map(|((query_id, residues), pn)| match pn {
             Some(pn) => {
-                let (base, len) = protein_span(&index, pn as usize);
-                let mismatches = epitope_mismatches(seq, base, len, residues, usize::MAX)
+                let (base, end) = index.protein_bounds(pn as usize);
+                let mismatches = epitope_mismatches(seq, base, end - base, residues, usize::MAX)
                     .ok_or_else(|| format!("protein {pn} does not reach every position of epitope {query_id}"))?;
                 Ok(epitope_record(query_id, &epitope_text(residues), residues, seq, base, pn as usize, mismatches))
             }
@@ -977,12 +950,7 @@ where
                 }
                 let local_p_idx = (encoded_hit % PROTEIN_INDEX_MULTIPLIER) as usize;
 
-                let prot_base = index.protein_offset(prot_num) as usize;
-                let prot_end = if prot_num < index.num_proteins {
-                    index.protein_offset(prot_num + 1) as usize
-                } else {
-                    index.seq_len
-                };
+                let (prot_base, prot_end) = index.protein_bounds(prot_num);
                 let protein = &index.mmap[index.seq_offset + prot_base..index.seq_offset + prot_end];
 
                 for &(true_start, end) in
@@ -1139,12 +1107,7 @@ pub(crate) fn run_metadata(pepidx_path: &str, protein_nums: Option<Vec<u32>>) ->
 fn short_protein_ranges(index: &PepIndex, min_len: usize, max_len: usize) -> Vec<(u32, usize, usize)> {
     let mut ranges = Vec::new();
     for prot_num in 1..=index.num_proteins {
-        let base = index.protein_offset(prot_num) as usize;
-        let end = if prot_num < index.num_proteins {
-            index.protein_offset(prot_num + 1) as usize
-        } else {
-            index.seq_len
-        };
+        let (base, end) = index.protein_bounds(prot_num);
         let len = end - base;
         if len >= min_len && len < max_len {
             ranges.push((prot_num as u32, base, end));
@@ -1153,11 +1116,15 @@ fn short_protein_ranges(index: &PepIndex, min_len: usize, max_len: usize) -> Vec
     ranges
 }
 
-/// Length of protein `prot_num` (1-based) in `index`.
-fn protein_len(index: &PepIndex, prot_num: usize) -> usize {
-    let base = index.protein_offset(prot_num) as usize;
-    let end = if prot_num < index.num_proteins { index.protein_offset(prot_num + 1) as usize } else { index.seq_len };
-    end - base
+/// One proteome entry searched, as a peptide, against the index of the queries: the same
+/// per-peptide search the forward pass runs, at the queries index's own k. The indel search
+/// leaves its positions text empty, since a reverse hit is numbered along the query instead.
+fn search_entry(entry: &str, edits: usize, indels: bool, queries: &PepIndex) -> Vec<HitRecord> {
+    if indels {
+        indel_search_peptide("", entry, edits, queries, false)
+    } else {
+        search_peptide("", entry, queries.k, edits, queries)
+    }
 }
 
 /// Reverse hits tallied per (query, edits): (query numbers, edit counts, hit counts) for every
@@ -1183,7 +1150,12 @@ pub(crate) fn run_short_target_counts(
     use std::collections::BTreeSet;
     use std::sync::atomic::{AtomicU64, Ordering};
     let proteome = PepIndex::open(proteome_path);
-    let q_len: Vec<usize> = (1..=queries.num_proteins).map(|n| protein_len(queries, n)).collect();
+    let q_len: Vec<usize> = (1..=queries.num_proteins)
+        .map(|n| {
+            let (base, end) = queries.protein_bounds(n);
+            end - base
+        })
+        .collect();
     let width = edits + 1;
     let tally: Vec<AtomicU64> = (0..q_len.len() * width).map(|_| AtomicU64::new(0)).collect();
     let chance = AtomicU64::new(0);
@@ -1193,12 +1165,7 @@ pub(crate) fn run_short_target_counts(
         .fold(BTreeSet::new, |mut lens, &(_, base, end)| {
             let entry = String::from_utf8_lossy(&proteome.mmap[proteome.seq_offset + base..proteome.seq_offset + end]);
             let entry_len = entry.chars().count();
-            let records = if indels {
-                indel_search_peptide("", &entry, edits, queries, false)
-            } else {
-                search_peptide("", &entry, queries.k, edits, queries)
-            };
-            for r in records {
+            for r in search_entry(&entry, edits, indels, queries) {
                 let (Some(q), Some(n), Some(start), Some(stop)) = (r.protein_num, r.mismatches, r.idx_start, r.idx_end) else {
                     continue;   // a miss record
                 };
@@ -1260,8 +1227,7 @@ pub(crate) type ShortHitColumns =
 
 /// The reversed half of the short-target search: every protein of `proteome_path` with
 /// `min_len <= length < max_len` is searched, as a peptide, against `queries` (an index of
-/// the user's queries: PepIndex::for_queries) by the same per-peptide search the forward pass runs -- search_peptide or
-/// indel_search_peptide, at the queries index's own k. Only hits are returned: the entries
+/// the user's queries: PepIndex::for_queries; see search_entry). Only hits are returned: the entries
 /// stay in the mmap and misses never leave Rust, so the cost follows the hits, not the
 /// (possibly million-entry) proteome. Rows come out in protein order.
 pub(crate) fn run_short_target_match(
@@ -1279,13 +1245,8 @@ pub(crate) fn run_short_target_match(
         .flat_map_iter(|&(num, base, end)| {
             // Lossy, as rs_short_proteins converts the entries it returns.
             let entry = String::from_utf8_lossy(&proteome.mmap[proteome.seq_offset + base..proteome.seq_offset + end]);
-            let records = if indels {
-                indel_search_peptide("", &entry, edits, queries, false)
-            } else {
-                search_peptide("", &entry, queries.k, edits, queries)
-            };
             // A hit record fills every field; only miss records leave them None.
-            records
+            search_entry(&entry, edits, indels, queries)
                 .into_iter()
                 .filter(|r| r.matched.is_some())
                 .map(|r| {

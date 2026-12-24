@@ -11,10 +11,20 @@ from ._rs import rs_preprocess
 MAX_INDEX_K = 16
 
 # Every k a search reads an index for. A peptide is searched at the largest of these that
-# still splits it into edits + 1 seeds (matcher.k_for). Seeds longer than 5 residues find
+# still splits it into edits + 1 seeds (k_for). Seeds longer than 5 residues find
 # nothing faster in a proteome: a 5-mer already occurs only a handful of times, so a larger k
 # would add an index and a separate search for no gain (measured on human, caps 4 to 16).
 SEARCH_KS = (2, 3, 4, 5)
+
+
+def k_for(length, edits):
+  """The k a peptide of `length` is searched at with `edits` mismatches or indels: the
+  largest that still splits it into edits + 1 disjoint k-mers, so at least one of them is
+  untouched in any match (pigeonhole) and recall is complete. Floored at 2, the smallest
+  index, where a peptide shorter than 2 * (edits + 1) loses that guarantee, and capped at
+  5, the largest (see SEARCH_KS): a smaller k only adds seeds, so the guarantee holds."""
+  return min(SEARCH_KS[-1], max(SEARCH_KS[0], length // (edits + 1)))
+
 
 # The .pepidx header: magic, k, protein count, sequence length, unique k-mers, positions,
 # metadata length. Every section's size follows from it (see preprocess.rs write_pepidx).

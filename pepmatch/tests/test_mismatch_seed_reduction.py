@@ -25,7 +25,7 @@ from collections import Counter
 import pytest
 from pepmatch import Matcher
 from pepmatch._rs import rs_match, rs_match_counts, rs_preprocess
-from pepmatch.matcher import k_for
+from pepmatch.preprocessor import k_for
 
 AMINO_ACIDS = 'ACDEFGHIKLMNPQRSTVWY'
 MISMATCHES = (1, 2, 3)

@@ -5,7 +5,8 @@ import polars as pl
 import pytest
 
 from pepmatch import Matcher
-from pepmatch.matcher import best_match_budgets, index_ks, pick_best_rows
+from pepmatch.best_match import best_match_budgets, pick_best_rows
+from pepmatch.matcher import index_ks
 
 # Best match with a ceiling: -m N caps the mismatch ladder at N (0 = exact only), and a
 # query with nothing within the ceiling gets one "no match" row. These tests are about the

@@ -8,7 +8,9 @@ from concurrent.futures import ThreadPoolExecutor
 import polars as pl
 from pathlib import Path
 from Bio import SeqIO
-from .preprocessor import SEARCH_KS, elapsed, prepare_indexes, ready_index
+from .best_match import (TIE_BREAKERS, best_match_indel_ceiling, best_match_layout, best_match_rounds,
+                         first_per_query, pick_best_rows)
+from .preprocessor import elapsed, k_for, prepare_indexes, ready_index
 from ._rs import (rs_match, rs_discontinuous, rs_discontinuous_fewest, rs_discontinuous_rows,
                   rs_metadata, rs_match_counts, rs_indel_match, rs_short_lengths, rs_short_target_match,
                   rs_short_target_counts, rs_queries_index)
@@ -38,6 +40,18 @@ def _after_index_end(columns, names):
   """`columns` with `names` placed right after Index end."""
   i = columns.index('Index end') + 1
   return columns[:i] + list(names) + columns[i:]
+
+
+def edit_columns(is_indels):
+  """The names of the edit-count and edit-positions columns of a search."""
+  return ('Indels', 'Indel Positions') if is_indels else ('Mismatches', 'Mutated Positions')
+
+
+def run_numbers():
+  """An expression numbering a frame's runs of consecutive rows with the same (Query ID, Query
+  Sequence), from 0."""
+  same = pl.struct('Query ID', 'Query Sequence')
+  return same.ne_missing(same.shift(1)).cum_sum().cast(pl.Int64) - 1
 
 
 def output_matches(df: pl.DataFrame, output_format: str, output_name: str) -> str:
@@ -77,75 +91,9 @@ def _return_dataframe(df: pl.DataFrame, output_format: str):
     return pd.DataFrame({col: df[col].to_list() for col in df.columns})
 
 
-def _count(n, singular, plural=None):
+def quantity(n, singular, plural=None):
   """'1 peptide', '2 peptides', '0 mismatches'."""
   return f'{n:,} {singular if n == 1 else plural or singular + "s"}'
-
-
-def k_for(length, edits):
-  """The k a peptide of `length` is searched at with `edits` mismatches or indels: the
-  largest that still splits it into edits + 1 disjoint k-mers, so at least one of them is
-  untouched in any match (pigeonhole) and recall is complete. Floored at 2, the smallest
-  index, where a peptide shorter than 2 * (edits + 1) loses that guarantee, and capped at
-  5, the largest (see SEARCH_KS): a smaller k only adds seeds, so the guarantee holds."""
-  return min(SEARCH_KS[-1], max(SEARCH_KS[0], length // (edits + 1)))
-
-
-# The most mismatch levels one best-match round adds. A round must find every match up to
-# its budget, so a wide one checks and collects far more than the best match needs; a narrow
-# one costs another round for a peptide without a close match. Three was fastest on human.
-BEST_MATCH_STEP = 3
-
-
-def best_match_budgets(length, cap=None):
-  """The mismatch budgets best match tries for a peptide of `length`, in order. While the
-  recall guarantee holds, a round goes as far as its k guarantees, but adds at most
-  BEST_MATCH_STEP levels: a 15-mer's three 5-mers guarantee 2 mismatches and are searched
-  once at 2, while a 40-mer's eight guarantee 7 and are searched at 2, 5 and 7. Every
-  budget is one its k guarantees, so the first round with a hit holds the closest match.
-  Past the guarantee, one more mismatch at a time. A ceiling `cap` (-m with best match)
-  ends the list there: the budgets below it, then the cap itself, so 0 is exact only."""
-  budgets = []
-  m = 0
-  while length >= 2 * (m + 1):
-    m = min(length // k_for(length, m) - 1, m + BEST_MATCH_STEP - 1)
-    budgets.append(m)
-    m += 1
-  budgets += range(m, length + 1)
-  if cap is None or cap >= budgets[-1]:
-    return budgets
-  return [b for b in budgets if b < cap] + [cap]
-
-
-# Best match searches indels up to 2, the most the indel search supports (check_search_options).
-BEST_MATCH_MAX_INDELS = 2
-
-
-def best_match_rounds(length, mismatch_cap=None, indel_cap=None):
-  """The rounds best match searches a peptide of `length` in, in order, each a (mismatch
-  budget, indel budget) pair where None means that search does not run. The ceilings are -m
-  and -i: None leaves mismatches uncapped and indels at BEST_MATCH_MAX_INDELS, 0 turns that
-  kind off. An indel counts the same as a mismatch, so with indels on the first rounds go
-  one edit at a time -- exact, then 1 edit and 2 edits in both searches -- and the first
-  round with a hit holds the fewest edits of either kind; past 2 edits only mismatches are
-  left, and the mismatch ladder (best_match_budgets) carries on. With indels off this is the
-  mismatch ladder alone."""
-  ladder = best_match_budgets(length, mismatch_cap)
-  indels = best_match_indel_ceiling(indel_cap)
-  if indels == 0:
-    return [(budget, None) for budget in ladder]
-  rounds = []
-  for edits in range(BEST_MATCH_MAX_INDELS + 1):
-    mismatches = edits if edits <= ladder[-1] else None   # the ladder ends at the cap (or the length)
-    indel = edits if 1 <= edits <= indels else None
-    if (mismatches, indel) != (None, None):
-      rounds.append((mismatches, indel))
-  return rounds + [(budget, None) for budget in ladder if budget > BEST_MATCH_MAX_INDELS]
-
-
-def best_match_indel_ceiling(indel_cap):
-  """How many indels best match searches up to: -i, or BEST_MATCH_MAX_INDELS when not given."""
-  return BEST_MATCH_MAX_INDELS if indel_cap is None else min(indel_cap, BEST_MATCH_MAX_INDELS)
 
 
 def index_ks(lengths, edits=0, best_match=False, mismatch_cap=None, indel_cap=None):
@@ -157,62 +105,6 @@ def index_ks(lengths, edits=0, best_match=False, mismatch_cap=None, indel_cap=No
                    for search in best_match_rounds(length, mismatch_cap, indel_cap)
                    for budget in search if budget is not None})
   return sorted({k_for(length, edits) for length in lengths})
-
-
-# The tie-breakers after the edit count, in order, as (expression, descending): gene priority,
-# canonical (unhyphenated) Protein ID, SwissProt reviewed, protein existence level and
-# non-fragment. A hit with no Protein Name ties with a Fragment, as in the old chain.
-TIE_BREAKERS = [
-  (pl.col('Gene Priority'), True),
-  (~pl.col('Protein ID').str.contains('-', literal=True), True),
-  (pl.col('SwissProt Reviewed'), True),
-  (pl.col('Protein Existence Level'), False),
-  ((~pl.col('Protein Name').str.contains('Fragment', literal=True)).fill_null(False), True),
-]
-
-
-def first_per_query(df, keys, descending):
-  """Each Query ID's first row after one stable sort by Query ID then `keys`, missing values
-  last (so missing metadata loses a tie but never drops a query). Rows come out by Query ID."""
-  df = df.sort([pl.col('Query ID'), *keys], descending=[False, *descending], nulls_last=True, maintain_order=True)
-  return df.filter(pl.col('Query ID').ne_missing(pl.col('Query ID').shift(1)))
-
-
-def pick_best_rows(df, edit_col):
-  """One row per Query ID, the best: fewest edits (`edit_col`), then TIE_BREAKERS, then the
-  first row in engine order (indel rows: by protein, then position; mismatch rows: by the
-  first full-seeding tile they hold, then position). One stable sort and a scan for each
-  Query ID's first row, in place of a filter per criterion. Rows come out ordered by Query ID."""
-  return first_per_query(df, [pl.col(edit_col), *(e for e, _ in TIE_BREAKERS)], [False, *(d for _, d in TIE_BREAKERS)])
-
-
-# Best match reports its edits as Mutations / Mutation Type / Mutated Positions: it is the one
-# search that can mix kinds of edit, so the count and its kind are separate columns.
-BEST_MATCH_COLUMNS = [
-  'Query ID', 'Query Sequence', 'Matched Sequence', 'Protein ID', 'Protein Name', 'Species',
-  'Taxon ID', 'Gene', 'Mutations', 'Mutation Type', 'Mutated Positions', 'Index start', 'Index end',
-  'Protein Existence Level', 'Gene Priority', 'SwissProt Reviewed',
-]
-
-
-def best_match_layout(df):
-  """A mismatch or indel results frame in the best-match columns: its edit count becomes
-  Mutations and its positions Mutated Positions ('[2, 8]' for mismatches, 'd: A[6]' for
-  indels), and Mutation Type says exact, mismatch, insertion, deletion, or no match, where the
-  edit cells are empty. A shorter match is a deletion from the query, a longer one an
-  insertion, as in the positions text ('d:' / 'i:')."""
-  indels = 'Indels' in df.columns
-  edits, positions = (pl.col('Indels'), 'Indel Positions') if indels else (pl.col('Mismatches'), 'Mutated Positions')
-  df = df.with_columns(pl.col('Matched Sequence').cast(pl.Utf8))   # Null-typed when every row missed
-  matched = pl.col('Matched Sequence')
-  kind = (pl.when(matched.str.len_bytes() < pl.col('Query Sequence').str.len_bytes()).then(pl.lit('deletion'))
-            .otherwise(pl.lit('insertion'))) if indels else pl.lit('mismatch')
-  return df.with_columns(
-    pl.when(matched.is_not_null()).then(edits).alias('Mutations'),
-    pl.when(matched.is_null()).then(pl.lit('no match')).when(edits == 0).then(pl.lit('exact'))
-      .otherwise(kind).alias('Mutation Type'),
-    pl.when(matched.is_not_null()).then(pl.col(positions)).alias('Mutated Positions'),
-  ).select(BEST_MATCH_COLUMNS)
 
 
 def whole_budget(name, value):
@@ -270,6 +162,9 @@ class Matcher:
     # reads them through max_mismatches / max_indels, where not passed means 0.
     self.mismatch_cap, self.indel_cap = max_mismatches, max_indels
     self.max_mismatches, self.max_indels = max_mismatches or 0, max_indels or 0
+    # Outside best match a search allows one kind of edit, up to `edits` of it.
+    self.is_indels = self.max_indels > 0 and not best_match
+    self.edits = self.max_indels or self.max_mismatches
 
     if output_format not in VALID_OUTPUT_FORMATS:
       raise ValueError(
@@ -425,7 +320,7 @@ class Matcher:
     unsearchable = self._unsearchable_rows()
     if not unsearchable:
       return df
-    is_indels = self.max_indels > 0 and not self.best_match
+    is_indels = self.is_indels
     if self.counts_only:   # a count of 0, as for a searched query with no hits
       misses = pl.DataFrame([(q, s, None, 0, 0, 0) for q, s, _, _ in unsearchable],
                             schema=self._count_schema(), orient='row')
@@ -443,8 +338,7 @@ class Matcher:
     # _merge_short_targets). Forward rows sort at 2 * run; a miss goes at 2 * run - 1, just
     # before the run of the first searchable query after it, or after the last run.
     runs = self._query_runs()['_run']
-    same = pl.struct('Query ID', 'Query Sequence')
-    df = df.with_columns(_order=(same.ne_missing(same.shift(1)).cum_sum().cast(pl.Int64) - 1) * 2)
+    df = df.with_columns(_order=run_numbers() * 2)
     if df['_order'].max() != 2 * runs[-1]:   # not one run per query: keep the misses last
       return pl.concat([df.drop('_order'), misses], how='vertical_relaxed')
     before = pl.Series([before for _, _, _, before in unsearchable], dtype=pl.Int64)
@@ -501,7 +395,7 @@ class Matcher:
       epitopes = [
         (qid, residues) for qid, residues in self.discontinuous_epitopes.items()
       ]
-      print(f"Searching {_count(len(epitopes), 'discontinuous epitope')} against {self.proteome_name} "
+      print(f"Searching {quantity(len(epitopes), 'discontinuous epitope')} against {self.proteome_name} "
             f"(max_mismatches={self.max_mismatches})...")
       results = rs_discontinuous(pepidx_path, epitopes, self.max_mismatches)
       discontinuous_df = self._to_dataframe(results, [pepidx_path])
@@ -523,22 +417,22 @@ class Matcher:
     if self.query:
       lengths = self._queries()['length']
       span = f'{lengths.min()}-{lengths.max()}' if lengths.min() != lengths.max() else f'{lengths.min()}'
-      parts.append(f'{_count(len(self.query), "peptide")} ({span} aa)')
+      parts.append(f'{quantity(len(self.query), "peptide")} ({span} aa)')
     if self.discontinuous_epitopes:   # counts are kept for linear peptides only
-      epitopes = _count(len(self.discontinuous_epitopes), 'discontinuous epitope')
+      epitopes = quantity(len(self.discontinuous_epitopes), 'discontinuous epitope')
       parts.append(epitopes + (' (not counted)' if self.counts_only else ''))
     if self.unsearchable:
       parts.append(f'{len(self.unsearchable):,} set aside')
     if self.best_match:
       mode = self._best_match_mode()
     elif self.counts_only and self.max_indels:
-      mode = f'counts up to {_count(self.max_indels, "indel")}'
+      mode = f'counts up to {quantity(self.max_indels, "indel")}'
     elif self.counts_only:
-      mode = f'counts up to {_count(self.max_mismatches, "mismatch", "mismatches")}'
+      mode = f'counts up to {quantity(self.max_mismatches, "mismatch", "mismatches")}'
     elif self.max_indels:
-      mode = f'up to {_count(self.max_indels, "indel")}'
+      mode = f'up to {quantity(self.max_indels, "indel")}'
     elif self.max_mismatches:
-      mode = f'up to {_count(self.max_mismatches, "mismatch", "mismatches")}'
+      mode = f'up to {quantity(self.max_mismatches, "mismatch", "mismatches")}'
     else:
       mode = 'exact'
     print(f'Queries:  {", ".join(parts + [mode])}')
@@ -563,7 +457,7 @@ class Matcher:
         forward, reverse = (int(df[c].sum() or 0) for c in ('Forward', 'Reverse'))
         split = f' ({forward:,} forward, {reverse:,} reverse)'
       print(f'Count done in {elapsed(start)}: {matched:,} of {total:,} queries matched, '
-            f'{_count(int(counted["Count"].sum() or 0), "hit")}{split}')
+            f'{quantity(int(counted["Count"].sum() or 0), "hit")}{split}')
     else:
       # Every query that found nothing has exactly one row with no Matched Sequence.
       total = len(self.query) + len(self.discontinuous_epitopes) + len(self.unsearchable)
@@ -574,7 +468,7 @@ class Matcher:
         reverse = int(df['Direction'].cast(pl.Utf8).eq('reverse').sum())
         split = f' ({hits - reverse:,} forward, {reverse:,} reverse)'
       print(f'Search done in {elapsed(start)}: {total - misses:,} of {total:,} queries matched, '
-            f'{_count(hits, "hit")}{split}')
+            f'{quantity(hits, "hit")}{split}')
     return df
 
   def _finish(self, df):
@@ -595,8 +489,8 @@ class Matcher:
     if mismatches is None:
       kinds.append('any number of mismatches')
     elif mismatches:
-      kinds.append(f'up to {_count(mismatches, "mismatch", "mismatches")}')
-    kinds.append(f'up to {_count(indels, "indel")}')
+      kinds.append(f'up to {quantity(mismatches, "mismatch", "mismatches")}')
+    kinds.append(f'up to {quantity(indels, "indel")}')
     return f'best match (fewest edits: {" or ".join(kinds)})'
 
   def _slots(self, queries, edits, action='Searching', is_indels=False):
@@ -612,7 +506,7 @@ class Matcher:
     paths = [self._index(k) for k in ks]
     per_k = dict(zip(*slot_series.value_counts().to_dict(as_series=False).values()))
     for slot, k in enumerate(ks):
-      print(f"{action} {_count(per_k[slot], 'peptide')} against {self.proteome_name} (k={k}, "
+      print(f"{action} {quantity(per_k[slot], 'peptide')} against {self.proteome_name} (k={k}, "
             f"{'max_indels' if is_indels else 'max_mismatches'}={edits})...")
     return paths, slots
 
@@ -632,8 +526,7 @@ class Matcher:
     max_indels=2 is homogeneous: two insertions or two deletions, never one of each. The
     text columns are cast to String so an indel batch that hits nothing has the same schema
     as one that does."""
-    is_indels = self.max_indels > 0
-    edits = self.max_indels if is_indels else self.max_mismatches
+    is_indels, edits = self.is_indels, self.edits
     self._recall_warning(edits)
     df = self._search_peptides(self.query, edits, is_indels)
     if is_indels:
@@ -643,7 +536,7 @@ class Matcher:
   def _count_schema(self):
     """Counts columns; the level is named after the search, Mismatches or Indels. Count is
     Forward + Reverse: hits holding the whole query, and entries found inside it."""
-    level = 'Indels' if self.max_indels > 0 else 'Mismatches'
+    level, _ = edit_columns(self.is_indels)
     return {'Query ID': pl.Utf8, 'Query Sequence': pl.Utf8, level: pl.Int64, 'Count': pl.UInt64,
             'Forward': pl.UInt64, 'Reverse': pl.UInt64}
 
@@ -657,11 +550,10 @@ class Matcher:
     schema = self._count_schema()
     if not self.query:   # counts are kept only for linear peptides
       return pl.DataFrame(schema=schema)
-    is_indels = self.max_indels > 0
-    edits = self.max_indels if is_indels else self.max_mismatches
+    is_indels, edits = self.is_indels, self.edits
     self._recall_warning(edits)
     paths, slots = self._slots(self.query, edits, action='Counting', is_indels=is_indels)
-    level = next(iter(set(schema) - {'Query ID', 'Query Sequence', 'Count', 'Forward', 'Reverse'}))
+    level, _ = edit_columns(is_indels)
     forward = pl.DataFrame(rs_match_counts(paths, self.query, edits, slots, is_indels),
                            schema={k: schema[k] for k in ('Query ID', 'Query Sequence', level, 'Count')}, orient='col')
     forward = forward.with_columns(pl.col('Count').alias('Forward'))
@@ -697,8 +589,7 @@ class Matcher:
     indels either way, and the forward search finds every one at these lengths (a query longer
     than an entry of MIN_TARGET_LEN residues has at least 2 * (2 + 1)) -- so it is counted once,
     as forward, as _merge_short_targets keeps it."""
-    is_indels = self.max_indels > 0
-    edits = self.max_indels if is_indels else self.max_mismatches
+    is_indels, edits = self.is_indels, self.edits
     found = self._run_reverse_search('Counting', lambda proteome, queries, lo, hi: rs_short_target_counts(
       proteome, queries, lo, hi, edits, is_indels, SHORT_TARGET_CHANCE_RESIDUES))
     if found is None:
@@ -734,8 +625,7 @@ class Matcher:
     Returns None when the search does not run, else (searched, results): queries index protein
     n + 1 is self.query[searched[n]] (searched an Int64 Series), and results holds run's result
     per group."""
-    is_indels = self.max_indels > 0
-    edits = self.max_indels if is_indels else self.max_mismatches
+    is_indels, edits = self.is_indels, self.edits
     queries = self._queries()
     longest = queries['length'].max()
     # Any of this proteome's indexes holds every entry's sequence, and they all number the
@@ -769,7 +659,7 @@ class Matcher:
 
     self._recall_warning(edits, what='proteome entries', lengths=[length for length, _ in lengths])
     sequences = queries['Query Sequence'].gather(searched).to_list()   # protein n + 1 is query searched[n]
-    print(f"{action} in reverse: {_count(sum(count for _, count in lengths), 'entry', 'entries')} of {self.proteome_name} "
+    print(f"{action} in reverse: {quantity(sum(count for _, count in lengths), 'entry', 'entries')} of {self.proteome_name} "
           f"({MIN_TARGET_LEN}+ aa, shorter than the longest query) inside the queries "
           f"(k={','.join(str(k) for k, _, _ in groups)}, {'max_indels' if is_indels else 'max_mismatches'}={edits})...")
     results = []
@@ -809,8 +699,7 @@ class Matcher:
     self.query), t_num (entry protein number), t_seq (the entry), win (the query window it
     aligned to), n (edits), qs / qe (1-based span of the query), positions (the Mutated or Indel
     Positions text, numbered along the query)."""
-    is_indels = self.max_indels > 0
-    edits = self.max_indels if is_indels else self.max_mismatches
+    is_indels, edits = self.is_indels, self.edits
     found = self._run_reverse_search('Searching', lambda proteome, queries, lo, hi: rs_short_target_match(
       proteome, queries, lo, hi, edits, is_indels))
     if found is None:
@@ -841,7 +730,7 @@ class Matcher:
     say where it landed in the query (_merge_short_targets turns them into Query Span), and
     edit positions are numbered along the query (the engine writes them). Returns None when
     nothing was found. Built column by column: a hit-heavy search has a row per hit."""
-    is_indels = self.max_indels > 0
+    is_indels = self.is_indels
     found = self._reverse_hits()
     if found is None:
       return None
@@ -868,10 +757,9 @@ class Matcher:
     if self._query_frame is None:
       ids, seqs = zip(*self.query) if self.query else ((), ())
       queries = pl.DataFrame({'Query ID': pl.Series(ids, dtype=pl.Utf8), 'Query Sequence': pl.Series(seqs, dtype=pl.Utf8)})
-      same = pl.struct('Query ID', 'Query Sequence')
       self._query_frame = queries.with_columns(
         length=pl.col('Query Sequence').str.len_chars().cast(pl.Int64),
-        _run=same.ne_missing(same.shift(1)).cum_sum().cast(pl.Int64) - 1,
+        _run=run_numbers(),
       )
     return self._query_frame
 
@@ -890,7 +778,7 @@ class Matcher:
     as '[start, end]', 1-based. A reverse hit the forward search already reported -- an entry
     shorter than the query only by the indels it absorbs -- is kept once, as its forward row.
     A query's miss row goes once it has a reverse hit; miss rows have neither column."""
-    forward = self._as_forward(forward, self.max_indels > 0)
+    forward = self._as_forward(forward, self.is_indels)
     if short is None:
       return forward
     hit = pl.col('Matched Sequence').is_not_null()
@@ -899,8 +787,7 @@ class Matcher:
     # least one each (a miss row if nothing hit), so a new (ID, sequence) pair starts the next
     # query's run; the reverse rows carry the run of the query they were found in.
     # Repeated identical queries share a run, and their rows are the same anyway.
-    same = pl.struct('Query ID', 'Query Sequence')
-    forward = forward.with_columns(_run=same.ne_missing(same.shift(1)).cum_sum() - 1)
+    forward = forward.with_columns(_run=run_numbers())
     # The reverse rows carry _queries' run numbers; the matching below and the sort rely on the
     # forward rows numbering the same runs (every query has at least one forward row).
     if forward['_run'].max() != self._queries()['_run'].max():
@@ -979,71 +866,72 @@ class Matcher:
     """Closest match per peptide, by fewest edits: each is searched in rounds (best_match_rounds),
     a mismatch search, an indel search or both, each at the k its budget allows, until a round
     finds a hit or its rounds, up to the ceilings -m and -i, run out. Rounds depend only on
-    length, so they work length by length, and a round searches every unmatched peptide with
-    one engine call per kind and budget. Each call's best rows are picked as they come
-    (pick_best_rows), then a round's mismatch and indel picks against each other, mismatches
-    first, so a full tie goes to the mismatch. Returns one row per peptide in the best-match
+    length, so they work length by length, and a round searches every unmatched peptide
+    (_best_match_round). Returns one row per peptide in the best-match
     columns, in query order, with the real Query IDs."""
-    position = pl.col('Query ID').cast(pl.Int64)
     by_length = {}
     for qid, seq in self._positional_query():
       by_length.setdefault(len(seq), []).append((qid, seq))
     rounds = {length: best_match_rounds(length, self.mismatch_cap, self.indel_cap) for length in by_length}
     picked, exhausted = [], []
-    past_guarantee, past_lengths = 0, set()
+    past_guarantee = {}   # length -> its peptides searched past the recall guarantee
     round_number = 0
     while by_length:
+      searches = {length: rounds[length][round_number] for length in by_length}
+      for length, budgets in searches.items():
+        if max(budget for budget in budgets if budget is not None) > length // 2 - 1:
+          past_guarantee.setdefault(length, len(by_length[length]))   # later rounds hold a subset
       searched = sum(len(peptides) for peptides in by_length.values())
-      before_round = len(exhausted)
-      calls = ({}, {})   # [is_indels]: budget -> the peptides searched at it
-      for length, peptides in by_length.items():
-        searches = rounds[length][round_number]
-        for is_indels, budget in enumerate(searches):
-          if budget is not None:
-            calls[is_indels].setdefault(budget, []).extend(peptides)
-        edits = max(budget for budget in searches if budget is not None)
-        if edits > length // 2 - 1 and length not in past_lengths:   # later rounds hold a subset
-          past_lengths.add(length)
-          past_guarantee += len(peptides)
-      round_picks = []
-      for is_indels in (False, True):
-        for budget, peptides in sorted(calls[is_indels].items()):
-          hits = self._search_peptides(peptides, budget, is_indels).filter(pl.col('Matched Sequence').is_not_null())
-          hits = pick_best_rows(hits.with_columns(position), 'Indels' if is_indels else 'Mismatches')
-          round_picks.append(best_match_layout(hits))
-      best = pl.concat(round_picks, how='vertical_relaxed')
-      if calls[0] and calls[1]:   # a peptide searched both ways has a row from each
-        best = pick_best_rows(best, 'Mutations')
+      best = self._best_match_round(by_length, searches)
       picked.append(best)
       matched = {str(i) for i in best['Query ID'].to_list()}
-      for length in list(by_length):
-        left = [p for p in by_length[length] if p[0] not in matched]
-        if left and round_number + 1 == len(rounds[length]):   # its last round: no match
-          exhausted += left
-          left = []
-        if left:
-          by_length[length] = left
-        else:
-          del by_length[length]
+      out_of_rounds, going_on = [], {}
+      for length, peptides in by_length.items():
+        left = [p for p in peptides if p[0] not in matched]
+        if round_number + 1 == len(rounds[length]):   # its last round: no match
+          out_of_rounds += left
+        elif left:
+          going_on[length] = left
+      exhausted += out_of_rounds
+      by_length = going_on
       remaining = sum(len(peptides) for peptides in by_length.values())
-      out_of_rounds = len(exhausted) - before_round
       print(f"  -> round {round_number + 1}: {len(matched):,} of {searched:,} matched"
-            + (f", {out_of_rounds:,} ended with no match" if out_of_rounds else "") + f", {remaining:,} left")
+            + (f", {len(out_of_rounds):,} ended with no match" if out_of_rounds else "") + f", {remaining:,} left")
       round_number += 1
     if past_guarantee:
       # A peptide of length L has L // 2 disjoint 2-mers, so up to L // 2 - 1 edits one of
       # them is sure to match exactly. Past that a seed may hold an edit every time.
-      print(f"Warning: {past_guarantee} peptide(s) had no match within the recall guarantee "
+      print(f"Warning: {sum(past_guarantee.values())} peptide(s) had no match within the recall guarantee "
             f"(L // 2 - 1 edits for a peptide of length L) and were searched past it; for "
             f"them a closer match than the one reported, or any match at all, may have been missed.")
 
     if exhausted:
       first = heapq.nsmallest(10, (int(qid) for qid, _ in exhausted))
       self._no_match = (len(exhausted), [self.query[i][0] for i in first])
-      picked.append(best_match_layout(self._miss_rows(exhausted)).with_columns(position))
+      picked.append(best_match_layout(self._miss_rows(exhausted)).with_columns(pl.col('Query ID').cast(pl.Int64)))
     best = pl.concat(picked, how='vertical_relaxed').sort('Query ID')
     real_ids = pl.Series([qid for qid, _ in self.query], dtype=pl.Utf8)
     return best.with_columns(real_ids.gather(best['Query ID']).alias('Query ID'))
+
+  def _best_match_round(self, by_length, searches):
+    """One best-match round: the peptides of each length in `by_length` searched at that
+    length's (mismatch budget, indel budget) in `searches`, with one engine call per kind and
+    budget. Each call's best rows are picked as they come (pick_best_rows), then the mismatch
+    and indel picks against each other, mismatches first, so a full tie goes to the mismatch."""
+    calls = ({}, {})   # [is_indels]: budget -> the peptides searched at it
+    for length, budgets in searches.items():
+      for is_indels, budget in enumerate(budgets):
+        if budget is not None:
+          calls[is_indels].setdefault(budget, []).extend(by_length[length])
+    picks = []
+    for is_indels in (False, True):
+      for budget, peptides in sorted(calls[is_indels].items()):
+        hits = self._search_peptides(peptides, budget, is_indels).filter(pl.col('Matched Sequence').is_not_null())
+        hits = hits.with_columns(pl.col('Query ID').cast(pl.Int64))   # positions, sorted as numbers
+        picks.append(best_match_layout(pick_best_rows(hits, edit_columns(is_indels)[0])))
+    best = pl.concat(picks, how='vertical_relaxed')
+    # A peptide searched both ways has a row from each.
+    return pick_best_rows(best, 'Mutations') if calls[0] and calls[1] else best
 
   def _best_match_epitopes(self, chunk=64):
     """Best match for the discontinuous epitopes: one row each, the fewest mismatches up to -m
@@ -1059,7 +947,7 @@ class Matcher:
     budget = self.mismatch_cap if self.mismatch_cap is not None else max(len(r) for _, r in epitopes)
     within = ('exact only' if self.mismatch_cap == 0 else 'fewest mismatches'
               + (f', up to {self.mismatch_cap:,}' if self.mismatch_cap is not None else ''))
-    print(f"Searching {_count(len(epitopes), 'discontinuous epitope')} against {self.proteome_name} ({within})...")
+    print(f"Searching {quantity(len(epitopes), 'discontinuous epitope')} against {self.proteome_name} ({within})...")
     winners = []
     for start in range(0, len(epitopes), chunk):
       ep, prot, mm = rs_discontinuous_fewest(pepidx_path, [r for _, r in epitopes[start:start + chunk]], budget)
@@ -1088,11 +976,11 @@ class Matcher:
     if mismatches is None:   # k=2 seeds still need one exact 2-mer, so "at any number" would overclaim
       kinds = ["the query's length in mismatches"]
     elif mismatches:
-      kinds = [_count(mismatches, 'mismatch', 'mismatches')]
+      kinds = [quantity(mismatches, 'mismatch', 'mismatches')]
     else:
       kinds = []
     if indels:
-      kinds.append(_count(indels, 'indel'))
+      kinds.append(quantity(indels, 'indel'))
     if mismatches is None:
       within = f'no match (searched up to {" / ".join(kinds)})'
     elif kinds:
@@ -1100,7 +988,7 @@ class Matcher:
     else:
       within = 'no exact match'
     more = f' ... and {n - len(first_ids):,} more' if n > len(first_ids) else ''
-    print(f'{_count(n, "query", "queries")} had {within}: {", ".join(first_ids)}{more}')
+    print(f'{quantity(n, "query", "queries")} had {within}: {", ".join(first_ids)}{more}')
 
   def _say_epitope_no_match(self, n, first_ids):
     """The no-match line for discontinuous epitopes, which take mismatches only. Uncapped, an
@@ -1108,14 +996,14 @@ class Matcher:
     if self.mismatch_cap is None:
       within = 'no match (no protein reaches all its positions)'
     elif self.mismatch_cap:
-      within = f'no match within {_count(self.mismatch_cap, "mismatch", "mismatches")}'
+      within = f'no match within {quantity(self.mismatch_cap, "mismatch", "mismatches")}'
     else:
       within = 'no exact match'
     more = f' ... and {n - len(first_ids):,} more' if n > len(first_ids) else ''
-    print(f'{_count(n, "discontinuous epitope")} had {within}: {", ".join(first_ids)}{more}')
+    print(f'{quantity(n, "discontinuous epitope")} had {within}: {", ".join(first_ids)}{more}')
 
-  def _metadata_table(self, pepidx_path: str, protein_nums=None) -> pl.DataFrame:
-    """Metadata for `protein_nums` (every protein when None), read from `pepidx_path`, the
+  def _metadata_table(self, pepidx_path: str, protein_nums) -> pl.DataFrame:
+    """Metadata for `protein_nums`, read from `pepidx_path`, the
     index the search just used. Protein numbers are that index's own FASTA ordinals, so any
     other file -- including one whose name merely shares this proteome's prefix, or a stale
     index of this proteome the freshness check cannot see -- would misattribute every hit.
@@ -1125,8 +1013,6 @@ class Matcher:
     returned holds at least the rows asked for, one per protein, so callers join on
     protein_num. A hit on a protein this index lacks means the search's indexes disagree,
     which raises."""
-    if protein_nums is None:
-      return self._read_metadata(pepidx_path, None)
     wanted = pl.Series(protein_nums, dtype=pl.UInt32)
     cache = self._metadata_cache.get(pepidx_path)
     if cache is not None:
@@ -1168,8 +1054,7 @@ class Matcher:
     """Column order of the results. Indel search reports Indels / Indel Positions and
     every other mode Mismatches / Mutated Positions, never both -- an empty twin column
     would imply a search that never ran."""
-    edit_col = 'Indels' if is_indels else 'Mismatches'
-    pos_col = 'Indel Positions' if is_indels else 'Mutated Positions'
+    edit_col, pos_col = edit_columns(is_indels)
     return [
       'Query ID','Query Sequence','Matched Sequence','Protein ID','Protein Name','Species',
       'Taxon ID','Gene', edit_col, pos_col,'Index start','Index end',
@@ -1186,8 +1071,7 @@ class Matcher:
     mode; an indel miss row's positions stay null."""
     qid, qseq, matched, pnum, mm, mutated, istart, iend = cols
 
-    edit_col = 'Indels' if is_indels else 'Mismatches'
-    pos_col = 'Indel Positions' if is_indels else 'Mutated Positions'
+    edit_col, pos_col = edit_columns(is_indels)
     final_columns = self._final_columns(is_indels)
 
     if not len(qid):   # lists from the engine, or Series

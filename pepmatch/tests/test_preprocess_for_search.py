@@ -4,8 +4,8 @@ import sys
 
 import pytest
 from pepmatch import Matcher, Preprocessor
-from pepmatch.matcher import index_ks, k_for
-from pepmatch.preprocessor import SEARCH_KS
+from pepmatch.matcher import index_ks
+from pepmatch.preprocessor import SEARCH_KS, k_for
 from pepmatch.shell import run_matcher, run_preprocessor
 
 FASTA = (

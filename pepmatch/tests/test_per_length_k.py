@@ -10,7 +10,8 @@ import polars.testing as plt
 import pytest
 from pepmatch import Matcher
 from pepmatch.benchmarker import Benchmarker
-from pepmatch.matcher import best_match_budgets, k_for
+from pepmatch.best_match import best_match_budgets
+from pepmatch.preprocessor import k_for
 
 AMINO_ACIDS = 'ACDEFGHIKLMNPQRSTVWY'
 
