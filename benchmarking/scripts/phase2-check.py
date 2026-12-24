@@ -257,6 +257,14 @@ def input_keys(path):
   return [(h.split()[0] if h.split() else '', s.upper()) for h, s in read_fasta(path)]
 
 
+def span_ends(span):
+  """(start, end) of a Query Span: '[3, 12]', or '3-12' as builds before 2026-12-23 wrote it."""
+  match = re.fullmatch(r'\[(\d+), (\d+)\]|(\d+)-(\d+)', span or '')
+  if not match:
+    raise ValueError(f'not a Query Span: {span!r}')
+  return tuple(int(n) for n in match.groups() if n)
+
+
 def runs(frame, key):
   """The key of each run of consecutive rows with the same key, in order."""
   import polars as pl
@@ -328,7 +336,7 @@ def compare_rows(mode, master_dump, branch_dump, diff_stem, query_file):
     for r in reverse.select(key + ['Matched Sequence', 'Index start', 'Index end', 'Query Span', edit]).iter_rows():
       qid, q, entry, start, end, span, edits = r
       try:
-        qs, qe = map(int, span.split('-'))
+        qs, qe = span_ends(span)
       except (AttributeError, ValueError):
         bad_reverse.append(r)
         continue
@@ -502,7 +510,7 @@ def oracle_reverse(proteins, workdir, n_queries, n_entries, threads):
       if row['Direction'] == 'forward' and row['Query Span'] is None:
         qs, qe = 1, len(q)
       elif row['Direction'] == 'reverse' and row['Query Span'] is not None:
-        qs, qe = map(int, row['Query Span'].split('-'))
+        qs, qe = span_ends(row['Query Span'])
       else:
         bad_span += 1
         continue
@@ -724,7 +732,7 @@ def oracle_reverse_human(records, query_sets, workdir, threads):
         if not clean(m):
           other_letters += 1
           continue
-        qs, qe = map(int, span.split('-'))
+        qs, qe = span_ends(span)
         found[(q, m, qs, qe)] += 1
       with Pool(threads, initializer=_init_oracle, initargs=({'entries': entries, 'edits': edits},)) as pool:
         per_seq = dict(zip(sorted(set(sequences)), pool.map(_human_reverse_expected, sorted(set(sequences)), chunksize=16)))
