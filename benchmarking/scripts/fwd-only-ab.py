@@ -22,8 +22,13 @@ hits all three alike):
 Builds are given as --variant NAME=FOLDER, each an unpacked wheel (the site-master and
 site-branch folders of a phase 2 run). The query sets are the phase 2 ones (same seed).
 
+A set named epitopes-N searches an epitope database instead of the proteome: N entries of 8-25 aa
+cut from human proteins, against 10,000 queries of 15-20 aa. About 30% of the queries are planted
+around an entry, with 0-2 edits, so only the reverse search can find that entry. planted_found
+says how many of the plants within the mode's budget branch-full found; a miss is a problem.
+
   fwd-only-ab.py --workdir W --outdir R --variant master=DIR --variant branch=DIR
-                 [--variant before=DIR] [--smoke]
+                 [--variant before=DIR] [--sets epitopes-100000,epitopes-1000000] [--smoke]
 
 Output in --outdir: fwd-only-ab.tsv (one line per config), fwd-only-ab.jsonl (everything),
 run-info.txt.
@@ -34,6 +39,8 @@ import importlib.util
 import json
 import os
 import platform
+import random
+import re
 import shutil
 import sys
 import time
@@ -50,6 +57,53 @@ TSV = ['set', 'queries', 'mode', 'threads', 'master_s', 'branch_fwd_s', 'branch_
        'fwd_over_master', 'full_over_master', 'reverse_timed_s', 'master_runs', 'fwd_runs', 'full_runs',
        'fwd_spread', 'rows_master', 'rows_fwd', 'rows_full', 'rows_ok', 'problem']
 BEFORE_TSV = ['before_full_s', 'full_over_before', 'before_reverse_timed_s', 'rows_before']
+EDITS = {'exact': ('sub', 0), 'mm1': ('sub', 1), 'mm2': ('sub', 2), 'indel1': ('indel', 1), 'indel2': ('indel', 2)}
+# How often each kind of plant is made: (kind, edits).
+PLANTS = [('sub', 0)] * 30 + [('sub', 1)] * 20 + [('sub', 2)] * 15 + [('indel', 1)] * 20 + [('indel', 2)] * 15
+
+
+def epitope_set(proteins, n_entries, n_queries, folder):
+  """An epitope database and its queries: (database FASTA, query FASTA, plants).
+  plants: [(query ID, entry ID, kind, edits)], only those whose entry is shorter than the query."""
+  folder.mkdir(parents=True, exist_ok=True)
+  rng = random.Random(f'{p2.SEED}-epitopes-{n_entries}-{n_queries}')
+  pool = [s for s in proteins if len(s) >= 40]
+  database, queries = folder / f'epitopes-{n_entries}.fasta', folder / f'epitopes-{n_entries}-queries.fasta'
+  entries, plants = [], []
+  with open(database, 'w') as f:
+    for i in range(n_entries):
+      length = rng.randint(8, 15) if rng.random() < 0.8 else rng.randint(16, 25)
+      protein = rng.choice(pool)
+      start, name = rng.randrange(len(protein) - length + 1), f'EPI{i:07d}'
+      f.write(f'>sp|{name}|{name} synthetic epitope OS=Homo sapiens OX=9606 GN={name} PE=1 SV=1\n'
+              f'{protein[start:start + length]}\n')
+      if length <= 17:
+        entries.append((name, protein, start, length))
+  with open(queries, 'w') as f:
+    for i in range(n_queries):
+      if rng.random() < 0.3:
+        name, protein, start, length = rng.choice(entries)
+        kind, edits = rng.choice(PLANTS)
+        size = rng.randint(max(15, length + 1), 20)
+        low = rng.randint(max(0, start + length - size), min(start, len(protein) - size))   # holds the whole entry
+        entry = protein[start:start + length]
+        edited = p2.substitute(entry, edits, rng) if kind == 'sub' else p2.indel(entry, edits, rng.random() < 0.5, rng)
+        sequence = protein[low:start] + edited + protein[start + length:low + size]
+        if len(sequence) > length:
+          plants.append((f'Q{i:06d}', name, kind, edits))
+      else:
+        sequence = p2.cut(pool, rng.randint(15, 20), rng)
+      f.write(f'>Q{i:06d}\n{sequence}\n')
+  return database, queries, plants
+
+
+def planted_found(dump, plants, mode):
+  """(found, planted) among the plants whose edits fit the mode's budget."""
+  import polars as pl
+  kind, budget = EDITS[mode]
+  wanted = {(q, e) for q, e, k, edits in plants if edits == 0 or (k == kind and edits <= budget)}
+  hits = pl.read_parquet(dump, columns=['Query ID', 'Protein ID']).drop_nulls()
+  return len(wanted & {(q, e.split('.')[0]) for q, e in hits.rows()}), len(wanted)
 
 
 def skipped(rules, name, mode, threads):
@@ -103,9 +157,15 @@ def main():
     proteome = workdir / 'human-smoke.fasta'
     proteome.write_text(''.join(f'>{h}\n{s}\n' for h, s in records))
     sizes, fixed, args.repeats, args.min_timed_s = [200], 200, 1, 0
-    wanted_sets = ['mixed-200', 'short-200']
+    wanted_sets = ['mixed-200', 'short-200', 'epitopes-2000']
   proteins = [s for _, s in p2.read_fasta(proteome) if p2.clean(s)]
   query_sets = p2.synthetic_sets(proteins, sizes, fixed, workdir / 'queries')
+  databases, plants = {}, {}
+  for name in wanted_sets:
+    if re.fullmatch(r'epitopes-\d+', name):
+      databases[name], query_sets[name], plants[name] = epitope_set(proteins, int(name.split('-')[1]), fixed,
+                                                                    workdir / 'queries')
+  columns = columns + (['planted_found', 'planted'] if plants else [])
   missing = [s for s in wanted_sets if s not in query_sets]
   if missing:
     sys.exit(f'unknown set(s) {missing}; available: {sorted(query_sets)}')
@@ -132,7 +192,8 @@ def main():
         shutil.rmtree(index_dir, ignore_errors=True)
         index_dir.mkdir(parents=True)
         dump = workdir / f'dump-{label}.parquet'
-        common = ['--query', str(config['query']), '--proteome', str(proteome), '--mode', config['mode'],
+        common = ['--query', str(config['query']), '--proteome', str(databases.get(config['set'], proteome)),
+                  '--mode', config['mode'],
                   '--index-dir', str(index_dir), '--min-timed-s', str(args.min_timed_s),
                   '--max-repeats', str(args.max_repeats), *flags]
         cold = p2.run_worker(args, sites[which], ['--worker', 'compare', '--phase', 'cold', '--repeats', '1'] + common,
@@ -144,6 +205,8 @@ def main():
                                                   '--repeats', str(args.repeats)] + common, config['threads'], args.cap_min)
         warm['cold_s'] = cold.get('cold_s')
         got[label] = warm
+        if label == 'branch-full' and 'warm_s' in warm and config['set'] in plants and config['mode'] in EDITS:
+          warm['planted_found'], warm['planted'] = planted_found(dump, plants[config['set']], config['mode'])
         dump.unlink(missing_ok=True)
       shutil.rmtree(workdir / 'idx', ignore_errors=True)
 
@@ -157,6 +220,9 @@ def main():
         ok = rows_ok
         if not rows_ok:
           bad.append(f'rows differ: master {m["rows"]}, branch-fwd {f["rows"]}')
+        if b.get('planted_found') != b.get('planted'):
+          ok = False
+          bad.append(f'planted entries: found {b["planted_found"]} of {b["planted"]}')
         before = got.get('before-full')
         if before is not None and before['rows'] != b['rows']:
           ok = False
@@ -176,6 +242,8 @@ def main():
           line += [fmt(before['warm_s']), fmt(b['warm_s'] / before['warm_s'], 2), fmt(before.get('reverse_s')), before['rows']]
         else:
           line += [''] * 4
+      if plants:
+        line += [b.get('planted_found', ''), b.get('planted', '')]
       out.writerow(line)
       table.flush()
       log.write(json.dumps({**{k: str(v) if k == 'query' else v for k, v in config.items()}, 'arms': got}) + '\n')
@@ -183,6 +251,7 @@ def main():
       print(f'{config["set"]:14} {config["mode"]:11} t{config["threads"]:<3} '
             f'master {line[4]:>8}  fwd {line[5]:>8}  full {line[6]:>8}  fwd/master {line[8]:>5}  full/master {line[9]:>5}'
             + (f'  before {line[20]:>8}  full/before {line[21]:>5}' if len(sites) == 3 else '')
+            + (f'  planted {b["planted_found"]}/{b["planted"]}' if 'planted' in b else '')
             + (f'  PROBLEM: {"; ".join(bad)}' if bad else ''), flush=True)
   print(f'\nfinished {time.strftime("%Y-%m-%dT%H:%M:%S%z")}; problems: {problems}', flush=True)
   return 1 if problems else 0
