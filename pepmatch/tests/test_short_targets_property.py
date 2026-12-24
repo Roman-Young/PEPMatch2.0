@@ -7,6 +7,7 @@ indel2_brute_force oracle with the roles swapped -- never by running the engine.
 
 The check_* functions return a list of problems so scripts/validate_short_targets.py can run
 them over thousands of seeds; the tests below run a fixed handful."""
+import json
 import random
 import re
 import pytest
@@ -158,8 +159,8 @@ def query_span(row):
   if row['Direction'] == 'forward' and row['Query Span'] is None:
     return 1, len(row['Query Sequence'])
   if row['Direction'] == 'reverse' and row['Query Span'] is not None:
-    start, end = row['Query Span'].split('-')
-    return int(start), int(end)
+    start, end = json.loads(row['Query Span'])
+    return start, end
   return None
 
 

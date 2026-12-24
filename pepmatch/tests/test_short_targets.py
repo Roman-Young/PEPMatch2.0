@@ -1,3 +1,4 @@
+import json
 import re
 import pytest
 import polars as pl
@@ -125,7 +126,7 @@ def assert_skipped(out):
 
 def rev(start, end):
   """Direction and Query Span of a reverse hit covering query positions start-end."""
-  return ('reverse', f'{start}-{end}')
+  return ('reverse', f'[{start}, {end}]')
 
 
 @pytest.mark.parametrize('target, q_start, q_end', [
@@ -284,7 +285,7 @@ def test_file_output_carries_query_span(tmp_path, fmt):
   assert path.exists()
   if fmt in ('csv', 'tsv', 'json'):   # no xlsx reader is installed
     df = pl.read_json(path) if fmt == 'json' else pl.read_csv(path, separator='\t' if fmt == 'tsv' else ',')
-    assert df.select('Direction', 'Query Span').row(0) == ('reverse', '3-12')
+    assert df.select('Direction', 'Query Span').row(0) == ('reverse', '[3, 12]')
 
 
 @pytest.mark.parametrize('entries, query', [
@@ -360,8 +361,8 @@ def test_reverse_hits_land_on_the_right_queries_among_duplicates_and_set_asides(
   queries.write_text(f'>s\nWWWWWW\n>x\n\n>q\n{QUERY}\n>t\nGGGGG\n>q\n{QUERY}\n>q\nSFVKSHFSRQLEE\n')
   df = search(tmp_path, {'N9': QUERY[3:12], 'X': 'C' * 30}, query=str(queries))
   assert df.select('Query ID', 'Query Sequence', 'Matched Sequence', 'Query Span').rows() == [
-    ('s', 'WWWWWW', None, None), ('x', '', None, None), ('q', QUERY, QUERY[3:12], '4-12'),
-    ('t', 'GGGGG', None, None), ('q', QUERY, QUERY[3:12], '4-12'), ('q', 'SFVKSHFSRQLEE', None, None)]
+    ('s', 'WWWWWW', None, None), ('x', '', None, None), ('q', QUERY, QUERY[3:12], '[4, 12]'),
+    ('t', 'GGGGG', None, None), ('q', QUERY, QUERY[3:12], '[4, 12]'), ('q', 'SFVKSHFSRQLEE', None, None)]
 
 
 @pytest.mark.parametrize('kwargs', [{}, {'max_mismatches': 1}, {'max_indels': 1}])
@@ -382,8 +383,8 @@ def test_every_normal_search_has_direction_and_query_span_after_index_end(tmp_pa
   hit = df['Matched Sequence'].is_not_null()
   assert set(df.filter(hit)['Direction']) <= {'forward', 'reverse'}
   rows = df.select('Query Sequence', 'Direction', 'Query Span').rows()
-  if QUERY in query:   # T lies inside it at 3-12
-    assert (QUERY, 'reverse', '3-12') in rows
+  if QUERY in query:   # T lies inside it at 3 to 12
+    assert (QUERY, 'reverse', '[3, 12]') in rows
   if 'K6, T7' in query:   # L reads K6 T7
     assert ('K6, T7', 'forward', None) in rows
   assert df.filter(~hit)['Direction'].is_null().all() and df.filter(~hit)['Query Span'].is_null().all()
@@ -467,7 +468,7 @@ def test_forward_rows_are_unchanged(monkeypatch, tmp_path, kwargs):
   assert added.height > 0
   assert (added['Direction'] == 'reverse').all()
   for q, m, span in added.select('Query Sequence', 'Matched Sequence', 'Query Span').rows():
-    start, end = map(int, span.split('-'))
+    start, end = json.loads(span)
     assert 1 <= start <= end <= len(q)
     assert end - start + 1 == len(m) or kwargs.get('max_indels')   # mismatches keep the length
   assert (added['Index start'] == 1).all()
@@ -492,7 +493,7 @@ def test_the_cli_searches_in_reverse_with_no_flag(tmp_path, monkeypatch):
   monkeypatch.setattr('sys.argv', ['pepmatch-match', '-q', str(queries), '-p', str(fasta),
                                    '-P', str(tmp_path), '-o', str(out)])
   run_matcher()
-  assert pl.read_csv(f'{out}.csv').select('Direction', 'Query Span').rows() == [('reverse', '3-12')]
+  assert pl.read_csv(f'{out}.csv').select('Direction', 'Query Span').rows() == [('reverse', '[3, 12]')]
   monkeypatch.setattr('sys.argv', ['pepmatch-match', '-q', str(queries), '-p', str(fasta), '-s'])
   with pytest.raises(SystemExit):   # -s is gone
     run_matcher()

@@ -924,7 +924,7 @@ class Matcher:
     short = short.join(forward_keys, on=key, how='anti', maintain_order='left')
     short = short.with_columns(
       pl.lit('reverse').alias('Direction'),
-      pl.concat_str(pl.col('Query start'), pl.lit('-'), pl.col('Query end')).alias('Query Span'),
+      pl.format('[{}, {}]', 'Query start', 'Query end').alias('Query Span'),
     ).select(columns)
 
     gained = short.select('Query ID', 'Query Sequence').unique()
