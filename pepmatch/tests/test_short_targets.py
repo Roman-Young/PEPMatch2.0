@@ -1,4 +1,3 @@
-import json
 import re
 import pytest
 import polars as pl
@@ -105,16 +104,17 @@ def forward_only(monkeypatch, tmp_path, entries, **kwargs):
 
 
 def hits(df):
-  """(Protein ID, Matched, edits, positions, Index start, Index end, Direction, Query Span)."""
+  """(Protein ID, Matched, edits, positions, Index start, Index end, Query start, Query end,
+  Direction)."""
   edit_col, pos_col = df.columns[8], df.columns[9]
   h = df.filter(pl.col('Matched Sequence').is_not_null())
   return sorted(zip(
     h['Protein ID'], h['Matched Sequence'], h[edit_col], h[pos_col],
-    h['Index start'], h['Index end'], h['Direction'], h['Query Span'],
+    h['Index start'], h['Index end'], h['Query start'], h['Query end'], h['Direction'],
   ))
 
 
-FWD = ('forward', None)
+FWD = (1, len(QUERY), 'forward')   # a forward hit of QUERY covers all of it
 
 
 def assert_skipped(out):
@@ -125,8 +125,8 @@ def assert_skipped(out):
 
 
 def rev(start, end):
-  """Direction and Query Span of a reverse hit covering query positions start-end."""
-  return ('reverse', f'[{start}, {end}]')
+  """Query start, Query end and Direction of a reverse hit covering query positions start-end."""
+  return (start, end, 'reverse')
 
 
 @pytest.mark.parametrize('target, q_start, q_end', [
@@ -197,7 +197,7 @@ def test_forward_row_wins_and_other_placements_are_kept(tmp_path):
   assert hits(df) == [
     ('T.1', 'A' * 9, 0, '[]', 1, 9, *rev(1, 9)),
     ('T.1', 'A' * 9, 0, '[]', 1, 9, *rev(2, 10)),
-    ('T.1', 'A' * 9, 1, 'd: A[2,9]', 1, 9, *FWD),
+    ('T.1', 'A' * 9, 1, 'd: A[2,9]', 1, 9, 1, 10, 'forward'),
     ('T.1', 'A' * 9, 1, 'i: A[2,8]', 1, 9, *rev(1, 8)),
     ('T.1', 'A' * 9, 1, 'i: A[3,9]', 1, 9, *rev(2, 9)),
     ('T.1', 'A' * 9, 1, 'i: A[4,10]', 1, 9, *rev(3, 10)),
@@ -233,7 +233,7 @@ def test_overlap_that_is_not_containment_is_not_reported(tmp_path, target, kwarg
 def test_query_with_no_hits_keeps_one_miss_row(tmp_path):
   df = search(tmp_path, {'T': 'WWWWWWWW'})
   assert df.height == 1
-  assert df.select('Direction', 'Query Span').row(0) == (None, None)
+  assert df.select('Query start', 'Query end', 'Direction').row(0) == (None, None, None)
 
 
 def test_miss_row_replaced_by_short_target_hit(tmp_path):
@@ -267,16 +267,16 @@ def test_sequence_version_off(tmp_path):
   assert hits(df)[0][0] == 'T'
 
 
-def test_discontinuous_epitope_hits_read_forward_with_no_span(tmp_path):
+def test_discontinuous_epitope_hits_read_forward_with_no_query_positions(tmp_path):
   df = search(tmp_path, {'T': QUERY[2:12], 'L': 'GGGG' + QUERY + 'GGGG'}, query=[QUERY, 'K6, T7'])
   disc = df.filter(pl.col('Query Sequence') == 'K6, T7')
   assert disc.height >= 1
-  assert disc['Direction'].to_list() == ['forward'] * disc.height and disc['Query Span'].is_null().all()
+  assert disc.select('Query start', 'Query end', 'Direction').unique().rows() == [(None, None, 'forward')]
   assert ('T.1', QUERY[2:12]) in df.select('Protein ID', 'Matched Sequence').rows()
 
 
 @pytest.mark.parametrize('fmt', ['csv', 'tsv', 'json', 'xlsx'])
-def test_file_output_carries_query_span(tmp_path, fmt):
+def test_file_output_carries_query_start_and_end(tmp_path, fmt):
   fasta = write_entries(tmp_path / 'db.fasta', {'T': QUERY[2:12]})
   out = tmp_path / 'results'
   Matcher(query=[QUERY], proteome_file=str(fasta), preprocessed_files_path=str(tmp_path),
@@ -285,7 +285,7 @@ def test_file_output_carries_query_span(tmp_path, fmt):
   assert path.exists()
   if fmt in ('csv', 'tsv', 'json'):   # no xlsx reader is installed
     df = pl.read_json(path) if fmt == 'json' else pl.read_csv(path, separator='\t' if fmt == 'tsv' else ',')
-    assert df.select('Direction', 'Query Span').row(0) == ('reverse', '[3, 12]')
+    assert df.select('Query start', 'Query end', 'Direction').row(0) == (3, 12, 'reverse')
 
 
 @pytest.mark.parametrize('entries, query', [
@@ -360,9 +360,9 @@ def test_reverse_hits_land_on_the_right_queries_among_duplicates_and_set_asides(
   queries = tmp_path / 'q.fasta'
   queries.write_text(f'>s\nWWWWWW\n>x\n\n>q\n{QUERY}\n>t\nGGGGG\n>q\n{QUERY}\n>q\nSFVKSHFSRQLEE\n')
   df = search(tmp_path, {'N9': QUERY[3:12], 'X': 'C' * 30}, query=str(queries))
-  assert df.select('Query ID', 'Query Sequence', 'Matched Sequence', 'Query Span').rows() == [
-    ('s', 'WWWWWW', None, None), ('x', '', None, None), ('q', QUERY, QUERY[3:12], '[4, 12]'),
-    ('t', 'GGGGG', None, None), ('q', QUERY, QUERY[3:12], '[4, 12]'), ('q', 'SFVKSHFSRQLEE', None, None)]
+  assert df.select('Query ID', 'Query Sequence', 'Matched Sequence', 'Query start', 'Query end').rows() == [
+    ('s', 'WWWWWW', None, None, None), ('x', '', None, None, None), ('q', QUERY, QUERY[3:12], 4, 12),
+    ('t', 'GGGGG', None, None, None), ('q', QUERY, QUERY[3:12], 4, 12), ('q', 'SFVKSHFSRQLEE', None, None, None)]
 
 
 @pytest.mark.parametrize('kwargs', [{}, {'max_mismatches': 1}, {'max_indels': 1}])
@@ -373,35 +373,40 @@ def test_reverse_hits_land_on_the_right_queries_among_duplicates_and_set_asides(
   ['', 'A B'],                  # set-aside queries only
   [QUERY, 'GGGGGGGGGG', ''],    # a mix
 ])
-def test_every_normal_search_has_direction_and_query_span_after_index_end(tmp_path, kwargs, query):
+def test_every_normal_search_has_query_positions_and_direction_after_index_end(tmp_path, kwargs, query):
   if 'max_indels' in kwargs and 'K6, T7' in query:
     pytest.skip('indels and epitopes are not searched together')
   df = search(tmp_path, {'T': QUERY[2:12], 'L': 'GGGG' + QUERY[:10] + 'GGGG'}, query=query, **kwargs)
   i = df.columns.index('Index end')
-  assert df.columns[i + 1:i + 3] == ['Direction', 'Query Span']
-  assert df.schema['Direction'] == pl.Utf8 and df.schema['Query Span'] == pl.Utf8
+  assert df.columns[i + 1:i + 4] == ['Query start', 'Query end', 'Direction']
+  assert [df.schema[c] for c in ('Query start', 'Query end', 'Direction')] == [pl.Int64, pl.Int64, pl.Utf8]
   hit = df['Matched Sequence'].is_not_null()
   assert set(df.filter(hit)['Direction']) <= {'forward', 'reverse'}
-  rows = df.select('Query Sequence', 'Direction', 'Query Span').rows()
+  rows = df.select('Query Sequence', 'Query start', 'Query end', 'Direction').rows()
   if QUERY in query:   # T lies inside it at 3 to 12
-    assert (QUERY, 'reverse', '[3, 12]') in rows
+    assert (QUERY, 3, 12, 'reverse') in rows
   if 'K6, T7' in query:   # L reads K6 T7
-    assert ('K6, T7', 'forward', None) in rows
-  assert df.filter(~hit)['Direction'].is_null().all() and df.filter(~hit)['Query Span'].is_null().all()
-  assert (df.filter(pl.col('Direction') == 'forward')['Query Span'].is_null()).all()
-  assert df.filter(pl.col('Direction') == 'reverse')['Query Span'].is_not_null().all()
+    assert ('K6, T7', None, None, 'forward') in rows
+  assert all(row == (None, None, None) for row in df.filter(~hit).select('Query start', 'Query end', 'Direction').rows())
+  for q, start, end, direction in df.filter(hit).select('Query Sequence', 'Query start', 'Query end', 'Direction').rows():
+    if q == 'K6, T7':   # separate positions, not a stretch of a sequence
+      assert (start, end) == (None, None)
+    elif direction == 'forward':   # the whole query
+      assert (start, end) == (1, len(q))
+    else:
+      assert 1 <= start <= end <= len(q)
 
 
 @pytest.mark.parametrize('kwargs', [{'best_match': True}, {'best_match': True, 'max_indels': 0},
                                     {'counts_only': True}, {'counts_only': True, 'max_indels': 1}])
 def test_best_match_and_counts_have_no_direction_columns(tmp_path, kwargs):
   df = search(tmp_path, {'T': QUERY[2:12]}, query=[QUERY, 'K6, T7'], **kwargs)
-  assert not {'Direction', 'Query Span', 'Query start', 'Query end'} & set(df.columns)
+  assert not {'Query start', 'Query end', 'Direction'} & set(df.columns)
 
 
 def test_best_match_does_not_search_in_reverse(tmp_path, capsys):
   df = search(tmp_path, {'T': QUERY[2:12]}, best_match=True)
-  assert not {'Direction', 'Query Span'} & set(df.columns) and df['Mutation Type'].to_list() == ['no match']
+  assert not {'Query start', 'Query end', 'Direction'} & set(df.columns) and df['Mutation Type'].to_list() == ['no match']
   assert 'reverse' not in capsys.readouterr().out
 
 
@@ -451,7 +456,9 @@ def test_forward_rows_are_unchanged(monkeypatch, tmp_path, kwargs):
   # Forward hits are untouched.
   whole = pl.col('Direction') == 'forward'
   off_hits = off.filter(hit)
-  assert off_hits.filter(~whole).height == 0 and off_hits['Query Span'].is_null().all()
+  assert off_hits.filter(~whole).height == 0
+  assert (off_hits['Query start'] == 1).all()
+  assert (off_hits['Query end'] == off_hits['Query Sequence'].str.len_chars()).all()
   forward = on.filter(hit & whole)
   plt.assert_frame_equal(forward.sort(forward.columns), off_hits.sort(off_hits.columns))
 
@@ -467,8 +474,7 @@ def test_forward_rows_are_unchanged(monkeypatch, tmp_path, kwargs):
   added = on.filter(hit & ~whole)
   assert added.height > 0
   assert (added['Direction'] == 'reverse').all()
-  for q, m, span in added.select('Query Sequence', 'Matched Sequence', 'Query Span').rows():
-    start, end = json.loads(span)
+  for q, m, start, end in added.select('Query Sequence', 'Matched Sequence', 'Query start', 'Query end').rows():
     assert 1 <= start <= end <= len(q)
     assert end - start + 1 == len(m) or kwargs.get('max_indels')   # mismatches keep the length
   assert (added['Index start'] == 1).all()
@@ -493,7 +499,7 @@ def test_the_cli_searches_in_reverse_with_no_flag(tmp_path, monkeypatch):
   monkeypatch.setattr('sys.argv', ['pepmatch-match', '-q', str(queries), '-p', str(fasta),
                                    '-P', str(tmp_path), '-o', str(out)])
   run_matcher()
-  assert pl.read_csv(f'{out}.csv').select('Direction', 'Query Span').rows() == [('reverse', '[3, 12]')]
+  assert pl.read_csv(f'{out}.csv').select('Query start', 'Query end', 'Direction').rows() == [(3, 12, 'reverse')]
   monkeypatch.setattr('sys.argv', ['pepmatch-match', '-q', str(queries), '-p', str(fasta), '-s'])
   with pytest.raises(SystemExit):   # -s is gone
     run_matcher()

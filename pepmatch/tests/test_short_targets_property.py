@@ -7,7 +7,6 @@ indel2_brute_force oracle with the roles swapped -- never by running the engine.
 
 The check_* functions return a list of problems so scripts/validate_short_targets.py can run
 them over thousands of seeds; the tests below run a fixed handful."""
-import json
 import random
 import re
 import pytest
@@ -154,12 +153,12 @@ def _apply(window, offset, edits):
 
 
 def query_span(row):
-  """(start, end) of the query a row covers: all of it for a forward row, its Query Span for
-  a reverse one; None when the two columns disagree with each other."""
-  if row['Direction'] == 'forward' and row['Query Span'] is None:
-    return 1, len(row['Query Sequence'])
-  if row['Direction'] == 'reverse' and row['Query Span'] is not None:
-    start, end = json.loads(row['Query Span'])
+  """(Query start, Query end) of a hit row; None when they are out of range or disagree with
+  its Direction (a forward row covers the whole query)."""
+  start, end, length = row['Query start'], row['Query end'], len(row['Query Sequence'])
+  if row['Direction'] == 'forward' and (start, end) == (1, length):
+    return start, end
+  if row['Direction'] == 'reverse' and start is not None and end is not None and 1 <= start <= end <= length:
     return start, end
   return None
 
@@ -185,7 +184,8 @@ def check_case(tmp_path, seed, mode):
     q, m = row['Query Sequence'], row['Matched Sequence']
     span = query_span(row)
     if span is None:
-      problems.append(f"{mode} seed {seed}: Direction {row['Direction']} with Query Span {row['Query Span']}")
+      problems.append(f"{mode} seed {seed}: Direction {row['Direction']} with query positions "
+                      f"{row['Query start']}-{row['Query end']}")
       continue
     qs, qe = span
     found.append((q, row['Protein ID'], m, row['Index start'], row['Index end'], qs, qe))
