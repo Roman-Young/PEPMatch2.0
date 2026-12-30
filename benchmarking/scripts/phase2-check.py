@@ -14,7 +14,7 @@ compare: every query set x mode, master and branch.
   (Short Targets) search is reported separately: it is new work on every search.
   Rows, from the warm run's last result:
     exact / mm1-3 / indel1-2   the branch's forward rows (Direction == forward, without the
-        new Direction and Query Span columns) equal master's hit rows, as a multiset over
+        new Query start, Query end and Direction columns) equal master's hit rows, as a multiset over
         every column the two share, so order inside and between queries may differ (the
         indel search now lists a query's hits by protein, then position, and master's put
         the k = 2 group first). The queries with no forward hit are the same. Reverse rows
@@ -84,7 +84,7 @@ MODES = {
 NORMAL = {'exact', 'mm1', 'mm2', 'mm3', 'indel1', 'indel2'}
 BRANCH_ONLY = {'counts_indel1'}
 INDEL_SET_MODES = ['exact', 'indel1', 'indel2', 'best', 'counts_indel1']
-NEW_COLUMNS = {'Direction', 'Query Span'}
+NEW_COLUMNS = ['Query start', 'Query end', 'Direction']   # right after Index end, in this order
 # The reverse step as a whole: engine calls, rows, metadata and the merge into the forward rows.
 REVERSE_METHODS = ['_short_target_search', '_merge_short_targets', '_reverse_counts']
 PAPER_SETS = {
@@ -257,14 +257,6 @@ def input_keys(path):
   return [(h.split()[0] if h.split() else '', s.upper()) for h, s in read_fasta(path)]
 
 
-def span_ends(span):
-  """(start, end) of a Query Span: '[3, 12]', or '3-12' as builds before 2026-12-23 wrote it."""
-  match = re.fullmatch(r'\[(\d+), (\d+)\]|(\d+)-(\d+)', span or '')
-  if not match:
-    raise ValueError(f'not a Query Span: {span!r}')
-  return tuple(int(n) for n in match.groups() if n)
-
-
 def runs(frame, key):
   """The key of each run of consecutive rows with the same key, in order."""
   import polars as pl
@@ -293,13 +285,17 @@ def compare_rows(mode, master_dump, branch_dump, diff_stem, query_file):
 
   if mode in NORMAL:
     edit = 'Indels' if mode.startswith('indel') else 'Mismatches'
-    # Columns: master's, plus Direction and Query Span right after Index end.
-    columns_ok = set(b.columns) == set(m.columns) | NEW_COLUMNS and 'Index end' in b.columns and \
-      b.columns[b.columns.index('Index end') + 1:b.columns.index('Index end') + 3] == ['Direction', 'Query Span']
+    # Columns: master's, plus Query start, Query end and Direction right after Index end.
+    columns_ok = set(b.columns) == set(m.columns) | set(NEW_COLUMNS) and 'Index end' in b.columns and \
+      b.columns[b.columns.index('Index end') + 1:b.columns.index('Index end') + 4] == NEW_COLUMNS
     check('columns', columns_ok)
     hit = pl.col('Matched Sequence').is_not_null()
     check('direction values', b.filter(hit & ~pl.col('Direction').is_in(['forward', 'reverse'])).height == 0
-          and b.filter(~hit & pl.col('Direction').is_not_null()).height == 0)
+          and b.filter(~hit & pl.any_horizontal(pl.col(c).is_not_null() for c in NEW_COLUMNS)).height == 0)
+    # A forward hit covers the whole query (epitopes, which leave these empty, are not in these sets).
+    check('forward query positions', b.filter(hit & (pl.col('Direction') == 'forward') & ~(
+      pl.col('Query start').eq_missing(1)
+      & pl.col('Query end').eq_missing(pl.col('Query Sequence').str.len_chars().cast(pl.Int64)))).height == 0)
     # Query order: one run per query, in input order; each query's forward rows before its reverse rows.
     branch_runs = runs(b, key)
     check('query order', branch_runs == wanted)
@@ -333,11 +329,9 @@ def compare_rows(mode, master_dump, branch_dump, diff_stem, query_file):
     # edit count the span and entry give.
     reverse = b.filter(hit & (pl.col('Direction') == 'reverse'))
     bad_reverse = []
-    for r in reverse.select(key + ['Matched Sequence', 'Index start', 'Index end', 'Query Span', edit]).iter_rows():
-      qid, q, entry, start, end, span, edits = r
-      try:
-        qs, qe = span_ends(span)
-      except (AttributeError, ValueError):
+    for r in reverse.select(key + ['Matched Sequence', 'Index start', 'Index end', 'Query start', 'Query end', edit]).iter_rows():
+      qid, q, entry, start, end, qs, qe, edits = r
+      if qs is None or qe is None or not 1 <= qs <= qe <= len(q):
         bad_reverse.append(r)
         continue
       window = q[qs - 1:qe]
@@ -346,14 +340,14 @@ def compare_rows(mode, master_dump, branch_dump, diff_stem, query_file):
          (edit == 'Mismatches' and len(window) != len(entry)) or edits != want:
         bad_reverse.append(r)
     dump('bad-reverse', pl.DataFrame(bad_reverse, schema=key + ['Matched Sequence', 'Index start', 'Index end',
-                                                                'Query Span', edit], orient='row')
+                                                                'Query start', 'Query end', edit], orient='row')
          if bad_reverse else pl.DataFrame())
     check('reverse rows', not bad_reverse)
     out.update(master_hits=m_hits.height, branch_forward=b_hits.height, reverse_rows=reverse.height,
                only_master=only_m.height, only_branch=only_b.height, bad_reverse=len(bad_reverse),
                bad_miss_rows=bad_miss.height, no_hit_master_only=len(m_none - b_none),
                no_hit_branch_only=len(b_none - m_none), missing_columns=sorted(set(m.columns) - set(b.columns)),
-               extra_columns=sorted(set(b.columns) - set(m.columns) - NEW_COLUMNS))
+               extra_columns=sorted(set(b.columns) - set(m.columns) - set(NEW_COLUMNS)))
   elif mode == 'best':
     me = m.group_by(key).agg(pl.col('Mismatches').min().alias('m'))
     be = b.group_by(key).agg(pl.col('Mutations').min().alias('b'), pl.col('Mutation Type').first().alias('type'))
@@ -507,11 +501,9 @@ def oracle_reverse(proteins, workdir, n_queries, n_entries, threads):
     found, bad_span, bad_edits = [], 0, 0
     for row in df.filter(df['Matched Sequence'].is_not_null()).iter_rows(named=True):
       q, m = row['Query Sequence'], row['Matched Sequence']
-      if row['Direction'] == 'forward' and row['Query Span'] is None:
-        qs, qe = 1, len(q)
-      elif row['Direction'] == 'reverse' and row['Query Span'] is not None:
-        qs, qe = span_ends(row['Query Span'])
-      else:
+      qs, qe = row['Query start'], row['Query end']
+      if qs is None or qe is None or not 1 <= qs <= qe <= len(q) or \
+         row['Direction'] not in ('forward', 'reverse') or (row['Direction'] == 'forward' and (qs, qe) != (1, len(q))):
         bad_span += 1
         continue
       window = q[qs - 1:qe]
@@ -728,11 +720,10 @@ def oracle_reverse_human(records, query_sets, workdir, threads):
       reverse = df.filter(pl.col('Direction') == 'reverse')
       found = Counter()
       other_letters = 0
-      for q, m, span in reverse.select('Query Sequence', 'Matched Sequence', 'Query Span').iter_rows():
+      for q, m, qs, qe in reverse.select('Query Sequence', 'Matched Sequence', 'Query start', 'Query end').iter_rows():
         if not clean(m):
           other_letters += 1
           continue
-        qs, qe = span_ends(span)
         found[(q, m, qs, qe)] += 1
       with Pool(threads, initializer=_init_oracle, initargs=({'entries': entries, 'edits': edits},)) as pool:
         per_seq = dict(zip(sorted(set(sequences)), pool.map(_human_reverse_expected, sorted(set(sequences)), chunksize=16)))
