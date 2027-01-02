@@ -400,7 +400,7 @@ class Matcher:
       rs_preprocess(self.proteome_file, k, pepidx_path)
     query = peptides or self.query
     print(f"Searching {len(query)} peptides against {self.proteome_name} (k={k}, max_mismatches={max_mismatches})...")
-    return rs_match(pepidx_path, query, k, max_mismatches), pepidx_path
+    return rs_match(pepidx_path, query, max_mismatches), pepidx_path
 
   def _search_counts(self, k, max_mismatches):
     """Count hits per (peptide, mismatch level) at k, building the index if absent."""
@@ -409,7 +409,7 @@ class Matcher:
       print(f"Preprocessing {self.proteome_name} with k={k}...")
       rs_preprocess(self.proteome_file, k, pepidx_path)
     print(f"Counting {len(self.query)} peptides against {self.proteome_name} (k={k}, max_mismatches={max_mismatches})...")
-    return rs_match_counts(pepidx_path, self.query, k, max_mismatches)
+    return rs_match_counts(pepidx_path, self.query, max_mismatches)
 
   def _counts_to_dataframe(self, cols):
     """Aggregate counts: one row per (query peptide, mismatch level) with a hit.

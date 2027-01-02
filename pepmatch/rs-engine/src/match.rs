@@ -4,7 +4,7 @@
 
 use memmap2::Mmap;
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs::File;
 
 // Both must match preprocess.rs. HEADER_SIZE is the byte width of the header fields:
@@ -181,45 +181,6 @@ fn decoded_positions(bytes: &[u8]) -> impl Iterator<Item = u64> + '_ {
     })
 }
 
-fn exact_match(peptide: &str, k: usize, index: &PepIndex) -> Vec<u64> {
-    let pep_bytes = peptide.as_bytes();
-    if pep_bytes.len() < k {
-        return vec![];
-    }
-
-    // Seeds: non-overlapping k-mer tiles plus the final k-mer, which together span every
-    // residue — so seeds agreeing on a start is equivalent to a full-length exact match.
-    let num_kmers = pep_bytes.len() - k + 1;
-    let mut target_indices: Vec<usize> = (0..num_kmers).step_by(k).collect();
-    let last = num_kmers - 1;
-    if !target_indices.contains(&last) {
-        target_indices.push(last);
-    }
-    target_indices.sort();
-    target_indices.dedup();
-
-    let mut hit_counts: HashMap<u64, usize> = HashMap::new();
-
-    // Each hit votes for the start it implies (hit position minus the seed's offset in the
-    // peptide); only starts every seed voted for span the whole peptide.
-    for &idx in &target_indices {
-        let kmer = &pep_bytes[idx..idx + k];
-        if let Some(positions) = index.lookup(kmer) {
-            for db_index in decoded_positions(positions) {
-                let candidate = db_index - idx as u64;
-                *hit_counts.entry(candidate).or_insert(0) += 1;
-            }
-        }
-    }
-
-    let required = target_indices.len();
-    hit_counts
-        .into_iter()
-        .filter(|&(_, count)| count == required)
-        .map(|(hit, _)| hit)
-        .collect()
-}
-
 /// The seed offsets of the full seeding: disjoint tiles when k divides the length, every
 /// offset otherwise.
 fn full_seed_offsets(len: usize, k: usize) -> impl Iterator<Item = usize> {
@@ -227,20 +188,19 @@ fn full_seed_offsets(len: usize, k: usize) -> impl Iterator<Item = usize> {
     (0..=len - k).step_by(step)
 }
 
-/// Mismatch search core, shared by the row and counts-only paths: calls
+/// Search core for exact and mismatch search, shared by the row and counts-only paths: calls
 /// `found(encoded start, mismatches, protein window)` once per distinct proteome window within
-/// `max_mismatches` of the peptide.
+/// `max_mismatches` of the peptide (0 for exact search).
 ///
-/// Seeding relies on the pigeonhole principle: within the mismatch budget at least one of the
-/// peptide's k-mers is exact, so every index hit is a candidate start. A peptide holding
-/// max_mismatches + 1 disjoint k-mers needs only that many seeds (the mismatches damage at
-/// most max_mismatches of them), so it looks up its rarest max_mismatches + 1 tiles, as indel
-/// search does. A shorter peptide has no such guarantee and keeps the full seeding, so what
-/// it finds is unchanged. A candidate is verified with one bounds lookup for its whole window
-/// and a plain comparison that stops once the budget is blown; a window that would run off
-/// its protein is rejected.
+/// Seeding relies on the pigeonhole principle: a peptide holding max_mismatches + 1 disjoint
+/// k-mers has at least one of them untouched in any match, so those seeds find every match
+/// (see rarest_pigeonhole_seeds). A shorter peptide has no such guarantee and is seeded at every
+/// tile, or every offset when k does not divide its length. A candidate is verified with one
+/// bounds lookup for its whole window and a plain comparison that stops once the budget is
+/// blown; a window that would run off its protein is rejected. When the one seed is the whole
+/// peptide (exact search at k = its length), every occurrence of it is a match as it stands.
 fn for_each_mismatch_hit<'a>(
-    pep_bytes: &[u8],
+    pep_bytes: &'a [u8],
     k: usize,
     max_mismatches: usize,
     index: &'a PepIndex,
@@ -248,6 +208,13 @@ fn for_each_mismatch_hit<'a>(
 ) {
     let peptide_len = pep_bytes.len();
     if peptide_len < k {
+        return;
+    }
+    if peptide_len == k {
+        // k-mers never span two proteins, so each occurrence lies inside its protein.
+        for start in index.lookup(pep_bytes).into_iter().flat_map(decoded_positions) {
+            found(start, 0, pep_bytes);
+        }
         return;
     }
     let seeds: Vec<usize> = if peptide_len >= k * (max_mismatches + 1) {
@@ -287,24 +254,30 @@ fn for_each_mismatch_hit<'a>(
     }
 }
 
-/// Mismatch search -> (matched sequence, mismatch count, encoded start) per hit.
+/// Exact or mismatch search -> (matched sequence, mismatch count, encoded start) per hit.
 ///
-/// Rows keep the order of the full seeding, which found each hit from the first of its seeds
-/// that the hit contains exactly and, within a seed, in position order. Sorting on that pair
-/// gives the same rows in the same order whichever seeds were actually looked up.
-fn mismatch_match(peptide: &str, k: usize, max_mismatches: usize, index: &PepIndex) -> Vec<(String, usize, u64)> {
+/// Rows keep the order of the full seeding: by the first of its seeds a hit contains exactly,
+/// then by position. That order does not depend on which seeds were actually looked up (the
+/// rarest ones), so the rows, and best match's pick among full ties, are the same whatever
+/// the proteome's k-mer counts. An exact hit contains every seed, so exact rows are in
+/// position order, as one seed's positions already are.
+fn mismatch_match<'a>(peptide: &'a str, k: usize, max_mismatches: usize, index: &'a PepIndex) -> Vec<(&'a [u8], usize, u64)> {
     let pep_bytes = peptide.as_bytes();
     let mut hits: Vec<(usize, u64, usize, &[u8])> = Vec::new();
     for_each_mismatch_hit(pep_bytes, k, max_mismatches, index, |start, mismatches, window| {
-        let first_seed = full_seed_offsets(pep_bytes.len(), k)
-            .find(|&idx| window[idx..idx + k] == pep_bytes[idx..idx + k])
-            .expect("a hit contains at least one seed of the full seeding");
+        let first_seed = if mismatches == 0 {
+            0
+        } else {
+            full_seed_offsets(pep_bytes.len(), k)
+                .find(|&idx| window[idx..idx + k] == pep_bytes[idx..idx + k])
+                .expect("a hit contains at least one seed of the full seeding")
+        };
         hits.push((first_seed, start, mismatches, window));
     });
-    hits.sort_unstable_by_key(|&(first_seed, start, _, _)| (first_seed, start));
-    hits.into_iter()
-        .map(|(_, start, mismatches, window)| (String::from_utf8(window.to_vec()).unwrap_or_default(), mismatches, start))
-        .collect()
+    if max_mismatches > 0 {
+        hits.sort_unstable_by_key(|&(first_seed, start, _, _)| (first_seed, start));
+    }
+    hits.into_iter().map(|(_, start, mismatches, window)| (window, mismatches, start)).collect()
 }
 
 struct HitRecord {
@@ -358,19 +331,13 @@ fn miss_record(query_id: &str, peptide: &str) -> HitRecord {
 }
 
 fn search_peptide(query_id: &str, peptide: &str, k: usize, max_mismatches: usize, index: &PepIndex) -> Vec<HitRecord> {
-    if max_mismatches == 0 {
-        let hits = exact_match(peptide, k, index);
-        if hits.is_empty() {
-            return vec![miss_record(query_id, peptide)];
-        }
-        hits.iter().map(|&hit| hit_record(query_id, peptide, peptide, 0, hit)).collect()
-    } else {
-        let hits = mismatch_match(peptide, k, max_mismatches, index);
-        if hits.is_empty() {
-            return vec![miss_record(query_id, peptide)];
-        }
-        hits.iter().map(|(matched_seq, mm, start)| hit_record(query_id, peptide, matched_seq, *mm, *start)).collect()
+    let hits = mismatch_match(peptide, k, max_mismatches, index);
+    if hits.is_empty() {
+        return vec![miss_record(query_id, peptide)];
     }
+    hits.iter()
+        .map(|&(matched, mm, start)| hit_record(query_id, peptide, std::str::from_utf8(matched).unwrap_or(""), mm, start))
+        .collect()
 }
 
 pub(crate) type Columns = (
@@ -798,8 +765,9 @@ pub(crate) fn run_metadata(pepidx_path: &str, protein_nums: Option<Vec<u32>>) ->
     metadata_columns(&index, protein_nums)
 }
 
-pub(crate) fn run(pepidx_path: &str, peptides: Vec<(String, String)>, k: usize, max_mismatches: usize) -> Columns {
+pub(crate) fn run(pepidx_path: &str, peptides: Vec<(String, String)>, max_mismatches: usize) -> Columns {
     let index = PepIndex::open(pepidx_path);
+    let k = index.k;
     let records: Vec<HitRecord> = peptides
         .par_iter()
         .flat_map_iter(|(query_id, peptide)| {
@@ -823,11 +791,7 @@ fn mismatch_count(peptide: &str, k: usize, max_mismatches: usize, index: &PepInd
 
 fn count_peptide(query_id: &str, peptide: &str, k: usize, max_mismatches: usize, index: &PepIndex) -> Vec<(String, String, i64, u64)> {
     let mut counts = vec![0u64; max_mismatches + 1];
-    if max_mismatches == 0 {
-        counts[0] = exact_match(peptide, k, index).len() as u64;
-    } else {
-        mismatch_count(peptide, k, max_mismatches, index, &mut counts);
-    }
+    mismatch_count(peptide, k, max_mismatches, index, &mut counts);
     let mut out = Vec::new();
     for (mm, &c) in counts.iter().enumerate() {
         if c > 0 {
@@ -837,8 +801,9 @@ fn count_peptide(query_id: &str, peptide: &str, k: usize, max_mismatches: usize,
     out
 }
 
-pub(crate) fn run_counts(pepidx_path: &str, peptides: Vec<(String, String)>, k: usize, max_mismatches: usize) -> CountColumns {
+pub(crate) fn run_counts(pepidx_path: &str, peptides: Vec<(String, String)>, max_mismatches: usize) -> CountColumns {
     let index = PepIndex::open(pepidx_path);
+    let k = index.k;
     let rows: Vec<(String, String, i64, u64)> = peptides
         .par_iter()
         .flat_map_iter(|(query_id, peptide)| {

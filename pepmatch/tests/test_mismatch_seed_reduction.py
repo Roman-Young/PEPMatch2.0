@@ -26,7 +26,7 @@ import pytest
 from pepmatch import Matcher
 
 AMINO_ACIDS = 'ACDEFGHIKLMNPQRSTVWY'
-MISMATCHES = (1, 2, 3)
+MISMATCHES = (0, 1, 2, 3)   # 0 is exact search, which runs through the same code
 KS = (0, 2, 3, 4)   # 0 lets Matcher choose k from the shortest query
 
 

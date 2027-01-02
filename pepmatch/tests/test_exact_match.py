@@ -174,6 +174,19 @@ def test_exact_match_invariant_to_k(mini_proteome, tmp_path):
   assert reported_hits(run_mini(mini_proteome, tmp_path)) == expected
 
 
+def test_exact_rows_come_in_proteome_order(tmp_path):
+  # A peptide's rows are ordered by protein, then position, whatever k found them, so the
+  # same search always writes the same file. The repeat gives each query many hits.
+  path = tmp_path / 'repeats.fasta'
+  path.write_text(''.join(f'>p{i}\n{"MKVLAT" * 6}\n' for i in range(1, 13)))
+  queries = ['KVLATM', 'MKVLATMKVLATM']
+  expected = [(q, f'p{i}', start + 1) for q in queries for i in range(1, 13)
+              for start in range(36 - len(q) + 1) if ('MKVLAT' * 6)[start:start + len(q)] == q]
+  for k in (2, 4, 5, 6):
+    df = run_mini(path, tmp_path, query=queries, k=k, sequence_version=False)
+    assert list(zip(df['Query Sequence'], df['Protein ID'], df['Index start'])) == expected, k
+
+
 def test_query_input_forms_agree(mini_proteome, tmp_path):
   # A list, a one-per-line .txt and a FASTA are three spellings of one query set;
   # only the Query IDs may differ, never the matches.
