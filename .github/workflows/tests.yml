@@ -48,6 +48,8 @@ jobs:
             test-file: pepmatch/tests/test_auto_k_completeness.py
           - name: Mismatch Seed Reduction
             test-file: pepmatch/tests/test_mismatch_seed_reduction.py
+          - name: Engine Slots
+            test-file: pepmatch/tests/test_engine_slots.py
 
     steps:
     - name: Checkout Code
